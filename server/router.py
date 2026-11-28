@@ -572,6 +572,7 @@ class BridgeRouter:
         workspace_dir: Path,
         timeout_seconds: int | None = None,
         binding_id: int | None = None,
+        extra_env: dict[str, str] | None = None,
     ) -> AgyResult:
         if conv_id:
             with self._state_guard:
@@ -583,6 +584,7 @@ class BridgeRouter:
                 workspace_dir=workspace_dir,
                 timeout_seconds=timeout_seconds,
                 binding_id=binding_id,
+                extra_env=extra_env,
             )
         finally:
             if conv_id:
@@ -808,7 +810,11 @@ class BridgeRouter:
                 )
 
             final_conv_id = result.conversation_id or conv_id
-            if final_conv_id and final_conv_id != binding.agy_conversation_id:
+            if (
+                final_conv_id
+                and is_safe_conversation_id(final_conv_id)
+                and final_conv_id != binding.agy_conversation_id
+            ):
                 self.store.set_conversation_id(binding.id, final_conv_id)
                 binding.agy_conversation_id = final_conv_id
 
@@ -901,6 +907,7 @@ class BridgeRouter:
                     conv_id=conv_id,
                     workspace_dir=Path(binding.workspace_dir),
                     timeout_seconds=RECOVERY_TIMEOUT_SECONDS,
+                    extra_env={"AGY_WATCHER_BRIEFING": "1"},  # Hard-deny 100% of tools on recovery turns
                 )
                 if rec.status == "SUCCESS" and rec.response:
                     tag = f"[{diag.category}"

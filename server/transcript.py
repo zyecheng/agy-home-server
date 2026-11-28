@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +18,10 @@ _USER_REQUEST_RE = re.compile(
 )
 _BRIDGE_HEADER_RE = re.compile(r"^\[channel:\s*[^\]]+\]\s*\n?", re.IGNORECASE)
 _SAFE_CONV_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_ALLOWED_TRANSCRIPT_NAMES = frozenset({"transcript.jsonl", "transcript_full.jsonl"})
+_MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024  # 64 MiB safety ceiling
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
 
 @dataclass(frozen=True)
@@ -47,12 +53,30 @@ def strip_bridge_header(text: str) -> str:
 
 
 def iter_transcript_entries(path: Path | None) -> Iterator[dict]:
-    """Yield parsed JSON dict entries from a transcript JSONL file, skipping malformed lines."""
-    if path is None or not path.exists():
+    """Yield parsed JSON dict entries from a regular non-symlink transcript JSONL file."""
+    if path is None:
         return
-    with path.open("r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            line = line.strip()
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return
+    except OSError:
+        os.close(fd)
+        return
+
+    bytes_read = 0
+    with os.fdopen(fd, "rb") as raw_fh:
+        for raw_line in raw_fh:
+            bytes_read += len(raw_line)
+            if bytes_read > _MAX_TRANSCRIPT_BYTES:
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
             if not line:
                 continue
             try:
@@ -61,6 +85,17 @@ def iter_transcript_entries(path: Path | None) -> Iterator[dict]:
                 continue
             if isinstance(obj, dict):
                 yield obj
+
+
+def _has_symlink_component(base: Path, rel_parts: tuple[str, ...]) -> bool:
+    if base.is_symlink():
+        return True
+    cur = base
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
 
 
 def resolve_transcript_file(
@@ -75,15 +110,27 @@ def resolve_transcript_file(
     if brain_dir is not None and conversation_id:
         if not is_safe_conversation_id(conversation_id):
             return None
-        logs_dir = brain_dir / conversation_id / ".system_generated" / "logs"
-        allowed_root = logs_dir.resolve()
+        if _has_symlink_component(brain_dir, (conversation_id, ".system_generated", "logs")):
+            return None
+        try:
+            resolved_brain = brain_dir.resolve()
+            logs_dir = brain_dir / conversation_id / ".system_generated" / "logs"
+            allowed_root = logs_dir.resolve()
+        except OSError:
+            return None
+        if not allowed_root.is_relative_to(resolved_brain) or allowed_root == resolved_brain:
+            return None
         if transcript_path is not None:
             try:
-                resolved_tp = transcript_path.resolve()
-                if resolved_tp.is_relative_to(allowed_root):
-                    if resolved_tp.name == "transcript.jsonl":
-                        candidates.append(resolved_tp.with_name("transcript_full.jsonl"))
-                    candidates.append(resolved_tp)
+                if (
+                    not transcript_path.is_symlink()
+                    and transcript_path.name in _ALLOWED_TRANSCRIPT_NAMES
+                ):
+                    resolved_tp = transcript_path.resolve()
+                    if resolved_tp.is_relative_to(allowed_root) and resolved_tp.parent == allowed_root:
+                        if resolved_tp.name == "transcript.jsonl":
+                            candidates.append(allowed_root / "transcript_full.jsonl")
+                        candidates.append(resolved_tp)
             except OSError:
                 pass
         candidates.append(logs_dir / "transcript_full.jsonl")
@@ -96,10 +143,16 @@ def resolve_transcript_file(
 
     for path in candidates:
         try:
+            if path.is_symlink():
+                continue
             resolved = path.resolve()
         except OSError:
             continue
-        if allowed_root is not None and not resolved.is_relative_to(allowed_root):
+        if allowed_root is not None and (
+            not resolved.is_relative_to(allowed_root)
+            or resolved.parent != allowed_root
+            or resolved.name not in _ALLOWED_TRANSCRIPT_NAMES
+        ):
             continue
         if resolved.is_file():
             return resolved

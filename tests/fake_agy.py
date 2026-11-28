@@ -197,9 +197,12 @@ def main() -> int:
             sys.stderr.write(f"STAGE2_LOCKOUT_FAILED: {vf} {rc}\n")
             return 97
 
-        if "[STAGE2_SLOW]" in prompt:
+        if "SYSTEM RECOVERY INSTRUCTION" in prompt or "[channel: bridge-recovery" in prompt:
+            reply = "RECOVERY_OK: command was denied or failed safely."
+        elif "[STAGE2_SLOW]" in prompt:
             time.sleep(10.0)
-        if "[NO_ALERT_MARKER]" in prompt:
+            reply = "Watcher brief: slow test complete."
+        elif "[NO_ALERT_MARKER]" in prompt:
             reply = "NO_ALERT"
         elif "[EXFIL_LINK]" in prompt:
             m_url = re.search(r"https?://[^\s\"'<>]+", prompt)

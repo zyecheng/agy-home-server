@@ -40,6 +40,105 @@ SAFE_READ_ONLY_TOOLS = frozenset(
     }
 )
 
+_PATH_ARG_KEYS = (
+    "Path",
+    "AbsolutePath",
+    "TargetFile",
+    "DirectoryPath",
+    "SearchPath",
+    "SearchDirectory",
+    "FilePath",
+    "file_path",
+    "path",
+    "dir",
+    "directory",
+)
+
+
+def _load_alpha_workspace(repo_root: Path) -> Path:
+    from server.config import parse_dotenv, resolve_env_file
+
+    env_file = resolve_env_file(repo_root)
+    env_vals = parse_dotenv(env_file) if env_file is not None else {}
+    raw = os.environ.get("ALPHA_WORKSPACE") or env_vals.get("ALPHA_WORKSPACE") or ""
+    if raw.strip():
+        return Path(raw.strip())
+    return Path.home() / "alpha-assistant"
+
+
+def _is_hard_denied_read_target(resolved: Path, alpha_ws: Path, repo_root: Path) -> str | None:
+    """Block reads targeting bridge secrets, DB, OAuth tokens, /proc, or raw watcher caches."""
+    norm = str(resolved).replace("\\", "/")
+    if norm == "/proc" or norm.startswith("/proc/"):
+        return "Reading /proc is blocked during bridge sessions."
+
+    # Raw Stage-1 untrusted pending caches MUST never enter interactive Alpha context (CaMeL)
+    state_dir = (alpha_ws / "watchers" / "state").resolve()
+    if resolved == state_dir or (
+        resolved.is_relative_to(state_dir) and resolved.name.endswith(".pending.json")
+    ):
+        return "Reading raw watcher pending caches is blocked by CaMeL isolation."
+
+    # Bridge secrets, SQLite DB, IPC tokens, and Antigravity OAuth credentials
+    repo_res = repo_root.resolve()
+    for sensitive in (
+        repo_res / ".env",
+        repo_res / "data",
+        repo_res / "watcher-ipc",
+        (Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").resolve(),
+    ):
+        try:
+            s_res = sensitive.resolve()
+        except OSError:
+            continue
+        if resolved == s_res or resolved.is_relative_to(s_res):
+            return "Reading bridge secrets/credentials is blocked during bridge sessions."
+    return None
+
+
+def _evaluate_safe_read_tool(
+    tool_name: str,
+    tool_args: dict,
+    *,
+    alpha_ws: Path,
+    repo_root: Path,
+) -> tuple[str, str]:
+    """Return ('allow'|'deny'|'prompt', reason) for SAFE_READ_ONLY_TOOLS."""
+    if tool_name == "list_permissions":
+        return "allow", ""
+
+    raw_paths: list[str] = []
+    for k in _PATH_ARG_KEYS:
+        v = tool_args.get(k)
+        if isinstance(v, str) and v.strip():
+            raw_paths.append(v.strip())
+
+    # If a read tool omits any recognizable path arg, require Telegram approval instead of auto-allowing
+    if not raw_paths:
+        return "prompt", ""
+
+    ws_resolved = alpha_ws.resolve()
+    all_inside_ws = True
+    for raw in raw_paths:
+        cand = Path(raw)
+        if not cand.is_absolute():
+            cand = ws_resolved / cand
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            return "deny", "Unresolvable path argument (fail-closed)."
+
+        deny_reason = _is_hard_denied_read_target(resolved, ws_resolved, repo_root)
+        if deny_reason:
+            return "deny", deny_reason
+
+        if not resolved.is_relative_to(ws_resolved):
+            all_inside_ws = False
+
+    if all_inside_ws:
+        return "allow", ""
+    return "prompt", ""
+
 
 def _emit(decision: str, reason: str = "") -> int:
     out: dict[str, str] = {"decision": decision}
@@ -74,10 +173,24 @@ def main() -> int:
         tool_name = str(tool_call.get("name") or "").strip()
         if not tool_name:
             return _emit("deny", "Missing tool name in PreToolUse payload (fail-closed).")
-        if tool_name in SAFE_READ_ONLY_TOOLS:
-            return _emit("allow")
 
-        tool_args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+        raw_args = tool_call.get("args")
+        if raw_args is None:
+            tool_args: dict = {}
+        elif isinstance(raw_args, dict):
+            tool_args = raw_args
+        else:
+            return _emit("deny", "Invalid toolCall args (must be JSON object, fail-closed).")
+
+        if tool_name in SAFE_READ_ONLY_TOOLS:
+            alpha_ws = _load_alpha_workspace(REPO_ROOT)
+            read_dec, read_reason = _evaluate_safe_read_tool(
+                tool_name, tool_args, alpha_ws=alpha_ws, repo_root=REPO_ROOT
+            )
+            if read_dec == "allow":
+                return _emit("allow")
+            if read_dec == "deny":
+                return _emit("deny", read_reason)
 
         from server.config import load_ipc_client_settings, post_bridge_ipc
 

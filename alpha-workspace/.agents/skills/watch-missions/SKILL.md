@@ -1,6 +1,6 @@
 ---
 name: watch-missions
-description: Scope, create, refine, and archive asynchronous proactive watch missions bound 1:1 to dedicated Telegram Mission Forum Topics.
+description: Scope, create, refine, archive, and permanently delete asynchronous proactive watch missions bound 1:1 to dedicated Telegram Mission Forum Topics.
 ---
 
 <!-- Copyright (c) 2026 zyecheng | SPDX-License-Identifier: BSD-3-Clause -->

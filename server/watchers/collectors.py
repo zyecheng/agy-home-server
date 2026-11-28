@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlunparse
 
 from ..agy_runner import AgyRunner
 from ..transcript import is_safe_conversation_id
@@ -41,6 +41,7 @@ _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _WS_RE = re.compile(r"\s+")
 _SAFE_MIME_RE = re.compile(r"^[a-z0-9.+_-]{1,40}/[a-z0-9.+_-]{1,60}$")
 _SAFE_PROBE_ERR_RE = re.compile(r"[^A-Za-z0-9_.:/\- ]+")
+_STRICT_PROBE_URL_RE = re.compile(r"^https?://[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]+$")
 _GITHUB_RESERVED_OWNERS = frozenset(
     {
         "about",
@@ -167,13 +168,42 @@ def _safe_http_url(raw: str) -> str:
     url = (raw or "").strip()
     if not url or len(url) > 400:
         return ""
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+        return ""
     try:
         parsed = urlparse(url)
-        if parsed.scheme.lower() in ("http", "https") and parsed.hostname:
+        if (
+            parsed.scheme.lower() in ("http", "https")
+            and parsed.hostname
+            and parsed.username is None
+            and parsed.password is None
+        ):
             return url
     except Exception:
         return ""
     return ""
+
+
+def _sanitize_probe_url(raw: str, *, max_len: int = 256) -> str:
+    """Strict CaMeL-safe URL normalizer for probe_url (strips fragments, rejects whitespace/prose)."""
+    safe = _safe_http_url(raw)
+    if not safe:
+        return ""
+    try:
+        parsed = urlparse(safe)
+        # Strip #fragment completely (common vector for arbitrary prose smuggling)
+        stripped = urlunparse(
+            (parsed.scheme.lower(), parsed.netloc, parsed.path, "", parsed.query, "")
+        )
+    except Exception:
+        return ""
+    if len(stripped) > max_len or not _STRICT_PROBE_URL_RE.match(stripped):
+        return ""
+    try:
+        validate_url_syntax(stripped)
+    except SSRFError:
+        return ""
+    return stripped
 
 
 def _sha256_id(val: str) -> str:
@@ -747,12 +777,8 @@ class _HtmlProbeParser(HTMLParser):
                 if len(self.alternate_feeds) >= 3:
                     return
                 resolved = urljoin(self._base_url, href)
-                safe = _safe_http_url(resolved)
+                safe = _sanitize_probe_url(resolved)
                 if not safe or safe in self._seen_feeds:
-                    return
-                try:
-                    validate_url_syntax(safe)
-                except SSRFError:
                     return
                 self._seen_feeds.add(safe)
                 self.alternate_feeds.append(safe)
@@ -860,7 +886,7 @@ def probe_url(
             "reason": f"unreachable:{err_code}",
         }
 
-    final_url = _safe_http_url(resp.url) or clean_input
+    final_url = _sanitize_probe_url(resp.url) or _sanitize_probe_url(clean_input)
     ctype = _sanitize_mime(resp.headers.get("content-type", ""))
     has_etag = bool(resp.headers.get("etag"))
     has_last_mod = bool(resp.headers.get("last-modified"))

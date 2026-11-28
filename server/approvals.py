@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import secrets
 import threading
 import time
@@ -20,6 +21,39 @@ log = logging.getLogger("agy-bridge.approvals")
 DEFAULT_APPROVAL_TIMEOUT_SECONDS = 120.0
 _INLINE_CMD_LIMIT = 1200
 _INLINE_CONTENT_LIMIT = 1000
+_SAFE_FILENAME_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_RUN_CMD_DISPLAYED_KEYS = frozenset(
+    {
+        "CommandLine",
+        "Cwd",
+        "WaitMsBeforeAsync",
+        "toolSummary",
+        "IsDaemon",
+        "NotificationTimeoutSeconds",
+    }
+)
+_FILE_EDIT_DISPLAYED_KEYS = frozenset(
+    {
+        "TargetFile",
+        "Path",
+        "AbsolutePath",
+        "CodeContent",
+        "Content",
+        "TargetContent",
+        "Target",
+        "ReplacementContent",
+        "Replacement",
+        "ReplacementChunks",
+        "Overwrite",
+        "Append",
+        "StartLine",
+        "EndLine",
+        "AllowMultiple",
+        "Instruction",
+        "Description",
+        "EmptyFile",
+    }
+)
 _FILE_EDIT_TOOLS = frozenset(
     {
         "write_to_file",
@@ -57,6 +91,17 @@ def _summarize_tool_call(tool_name: str, tool_args: dict) -> tuple[str, str | No
         lines = [f"Tool: {tool_name}"]
         if cwd:
             lines.append(f"Cwd: {cwd}")
+        extra_keys = {k: v for k, v in tool_args.items() if k not in _RUN_CMD_DISPLAYED_KEYS}
+        if extra_keys:
+            extra_json = json.dumps(extra_keys, indent=2, ensure_ascii=False)
+            if len(cmd) + len(extra_json) <= _INLINE_CMD_LIMIT:
+                lines.append(f"Command:\n{cmd}")
+                lines.append(f"Extra args:\n{extra_json}")
+                return "\n".join(lines), None
+            lines.append(
+                f"Command (full args attached — {len(full_json):,} chars):\n{cmd[:_INLINE_CMD_LIMIT]}..."
+            )
+            return "\n".join(lines), full_json
         if len(cmd) <= _INLINE_CMD_LIMIT:
             lines.append(f"Command:\n{cmd}")
             return "\n".join(lines), None
@@ -93,6 +138,11 @@ def _summarize_tool_call(tool_name: str, tool_args: dict) -> tuple[str, str | No
                 "Chunks:\n"
                 + json.dumps(tool_args["ReplacementChunks"], indent=2, ensure_ascii=False)
             )
+        extra_edit = {k: v for k, v in tool_args.items() if k not in _FILE_EDIT_DISPLAYED_KEYS}
+        if extra_edit:
+            content_parts.append(
+                "Extra args:\n" + json.dumps(extra_edit, indent=2, ensure_ascii=False)
+            )
         body = "\n\n".join(content_parts) if content_parts else full_json
         if len(body) <= _INLINE_CONTENT_LIMIT:
             lines.append(body)
@@ -103,16 +153,18 @@ def _summarize_tool_call(tool_name: str, tool_args: dict) -> tuple[str, str | No
         )
         return "\n".join(lines), f"Tool: {tool_name}\nFile: {target}\n\n{body}\n"
 
-    for key in ("Url", "TargetFile", "Path", "AbsolutePath"):
-        val = tool_args.get(key)
-        if val:
-            s = str(val).strip()
-            if len(s) <= _INLINE_CONTENT_LIMIT and len(full_json) <= _INLINE_CMD_LIMIT:
-                return f"Tool: {tool_name}\n{key}: {s}", None
-            return (
-                f"Tool: {tool_name}\n{key}: {s[:400]}\n(Full args attached)",
-                full_json,
-            )
+    # Only use the single-field shorthand when there are NO other keys to hide!
+    if len(tool_args) == 1:
+        for key in ("Url", "TargetFile", "Path", "AbsolutePath"):
+            val = tool_args.get(key)
+            if val:
+                s = str(val).strip()
+                if len(s) <= _INLINE_CONTENT_LIMIT:
+                    return f"Tool: {tool_name}\n{key}: {s}", None
+                return (
+                    f"Tool: {tool_name}\n{key}: {s[:400]}\n(Full args attached)",
+                    full_json,
+                )
 
     if len(full_json) <= _INLINE_CONTENT_LIMIT:
         return f"Tool: {tool_name}\nArgs: {full_json}", None
@@ -208,11 +260,12 @@ class ApprovalManager:
         try:
             # When the inline summary was shortened, attach the full payload BEFORE prompting
             if full_payload is not None:
+                safe_tool = _SAFE_FILENAME_TOKEN_RE.sub("_", str(tool_name or "tool")).strip("._-")[:40] or "tool"
                 self.telegram.send_document(
                     chat_id,
-                    filename=f"approval-{tool_name}-{digest}.txt",
+                    filename=f"approval-{safe_tool}-{digest}.txt",
                     content=full_payload.encode("utf-8"),
-                    caption=f"Full payload for {tool_name} [id:{digest}]",
+                    caption=f"Full payload for {safe_tool} [id:{digest}]",
                     thread_id=thread_id,
                 )
 

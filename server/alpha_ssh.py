@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -18,6 +19,27 @@ if str(REPO_ROOT) not in sys.path:
 from server.agy_runner import build_scrubbed_env
 from server.config import BridgeConfig
 from server.db import Binding, BridgeStore
+from server.transcript import is_safe_conversation_id
+
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _clean_display(text: str, max_len: int = 24) -> str:
+    return _CTRL_RE.sub(" ", text or "").strip()[:max_len]
+
+
+def _resolve_pinned_workspace(config: BridgeConfig, raw_workspace: str) -> Path:
+    """Ensure alpha-ssh ONLY attaches inside config.alpha_workspace (blocks DB workspace pivot)."""
+    expected = config.alpha_workspace.resolve()
+    if config.alpha_workspace.is_symlink():
+        raise ValueError(f"Refusing symlinked alpha workspace: {config.alpha_workspace}")
+    if raw_workspace:
+        cand = Path(raw_workspace)
+        if cand.is_symlink() or cand.resolve() != expected:
+            raise ValueError(
+                f"Refusing unexpected workspace_dir {raw_workspace!r}; expected {expected}"
+            )
+    return expected
 
 
 def select_binding(bindings: list[Binding], query: str) -> Binding | None:
@@ -61,9 +83,11 @@ def main() -> int:
             return 0
         print(f"{'ID':<4} {'TYPE':<11} {'THREAD':<8} {'MIRROR':<13} {'TOPIC / LABEL':<24} {'AGY CONVERSATION ID'}")
         for b in bindings:
-            label = "DM" if b.chat_type == "private" else (b.topic_name or f"topic-{b.thread_id}")
+            raw_label = "DM" if b.chat_type == "private" else (b.topic_name or f"topic-{b.thread_id}")
+            label = _clean_display(raw_label, 24)
+            conv_disp = _clean_display(b.agy_conversation_id or "(uninitialized)", 64)
             print(
-                f"{b.id:<4} {b.chat_type:<11} {b.thread_id:<8} {b.mirror_mode:<13} {label[:24]:<24} {b.agy_conversation_id or '(uninitialized)'}"
+                f"{b.id:<4} {b.chat_type:<11} {b.thread_id:<8} {b.mirror_mode:<13} {label:<24} {conv_disp}"
             )
         print("\nUsage: alpha-ssh <binding_id | dm | topic_substring>")
         return 0
@@ -77,11 +101,22 @@ def main() -> int:
     if not target.agy_conversation_id:
         print(f"Binding {target.id} has no agy conversation yet (send one message first).", file=sys.stderr)
         return 1
+    if not is_safe_conversation_id(target.agy_conversation_id):
+        print(
+            f"Refusing unsafe conversation_id on binding {target.id}.",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        pinned_ws = _resolve_pinned_workspace(config, target.workspace_dir)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
 
-    os.chdir(target.workspace_dir)
+    os.chdir(pinned_ws)
     env = build_scrubbed_env(config.agy_bin, bridge_origin=False)
     args = [config.agy_bin, "--conversation", target.agy_conversation_id]
-    print(f"Attaching to {target.agy_conversation_id} in {target.workspace_dir} (mirror={target.mirror_mode})...")
+    print(f"Attaching to {target.agy_conversation_id} in {pinned_ws} (mirror={target.mirror_mode})...")
     os.execvpe(config.agy_bin, args, env)
     return 0
 

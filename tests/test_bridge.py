@@ -136,6 +136,7 @@ class FakeRunner:
         workspace_dir=None,
         timeout_seconds=None,
         binding_id=None,
+        extra_env=None,
     ) -> AgyResult:
         idx = len(self.calls)
         self.calls.append(
@@ -145,6 +146,7 @@ class FakeRunner:
                 "cwd": workspace_dir,
                 "timeout_seconds": timeout_seconds,
                 "binding_id": binding_id,
+                "extra_env": extra_env,
             }
         )
         if self.on_call is not None:
@@ -514,7 +516,10 @@ class BridgeTestCase(unittest.TestCase):
         router = BridgeRouter(self.cfg, self.store, runner, self.tg)  # type: ignore[arg-type]
         router._process_batch([InboundMessage("telegram", "111", 0, "private", 111, "u", "20", "你能查一下系统资源吗")])
 
-        self.assertEqual(len(runner.calls), 2)
+        # Verify recovery turn enforces AGY_WATCHER_BRIEFING=1 zero-tool lockout & nonce delimiters (MANTIS-06)
+        self.assertEqual(runner.calls[1]["extra_env"], {"AGY_WATCHER_BRIEFING": "1"})
+        self.assertIn("<untrusted_data_", runner.calls[1]["prompt"])
+        self.assertIn('field="attempted_tools"', runner.calls[1]["prompt"])
         self.assertIn("permission_denied", runner.calls[1]["prompt"])
         self.assertIn("<untrusted_data", runner.calls[1]["prompt"])
         self.assertEqual(runner.calls[1]["timeout_seconds"], 45)
@@ -572,7 +577,10 @@ class BridgeTestCase(unittest.TestCase):
         router = BridgeRouter(self.cfg, self.store, runner, self.tg)  # type: ignore[arg-type]
         router._process_batch([InboundMessage("telegram", "111", 0, "private", 111, "u", "22", "check disk")])
 
-        self.assertEqual(len(runner.calls), 2)
+        # Verify recovery turn enforces AGY_WATCHER_BRIEFING=1 zero-tool lockout & nonce delimiters (MANTIS-06)
+        self.assertEqual(runner.calls[1]["extra_env"], {"AGY_WATCHER_BRIEFING": "1"})
+        self.assertIn("<untrusted_data_", runner.calls[1]["prompt"])
+        self.assertIn('field="attempted_tools"', runner.calls[1]["prompt"])
         sent_text = self.tg.sent_messages[0]["text"]
         self.assertIn("permission_denied", sent_text)
         self.assertIn("df -h", sent_text)
@@ -849,14 +857,69 @@ class BridgeTestCase(unittest.TestCase):
         self.assertEqual(proc_bridge.returncode, 0)
         self.assertEqual(json.loads(proc_bridge.stdout)["decision"], "deny")
 
-        # Bridge session: vetted read-only tool -> allow; unknown/MCP tool -> fail-closed deny
-        ro_in = json.dumps({"conversationId": "conv-1", "toolCall": {"name": "view_file", "args": {"AbsolutePath": "/tmp/a"}}})
-        proc_ro = subprocess.run([sys.executable, str(script)], input=ro_in, text=True, capture_output=True, env=env_bridge, timeout=10)
-        self.assertEqual(json.loads(proc_ro.stdout)["decision"], "allow")
+        # Bridge session: read-only tools strictly scoped to ALPHA_WORKSPACE; secrets & pending.json hard-denied
+        env_bridge["ALPHA_WORKSPACE"] = str(self.workspace)
+        for ok_path in (
+            str(self.workspace / "watchers" / "missions" / "demo.json"),
+            str(self.workspace / "inbox" / "conv-1" / "photo.jpg"),
+            str(self.workspace / ".agents" / "skills" / "watch-missions" / "SKILL.md"),
+            "memory/notes.md",
+        ):
+            ro_ok = json.dumps({"conversationId": "conv-1", "toolCall": {"name": "view_file", "args": {"AbsolutePath": ok_path}}})
+            proc_ok = subprocess.run([sys.executable, str(script)], input=ro_ok, text=True, capture_output=True, env=env_bridge, timeout=10)
+            self.assertEqual(json.loads(proc_ok.stdout)["decision"], "allow", f"Expected workspace read allowed: {ok_path}")
+
+        repo_root = Path(__file__).resolve().parent.parent
+        for blocked_path in (
+            str(repo_root / ".env"),
+            str(repo_root / "data" / "ipc.token"),
+            str(repo_root / "data" / "bridge.db"),
+            str(repo_root / "watcher-ipc" / "watcher.token"),
+            str(self.workspace / "watchers" / "state" / "demo.pending.json"),
+            str(self.workspace / "watchers" / "state"),
+            "/tmp/outside-workspace.txt",
+        ):
+            ro_blk = json.dumps({"conversationId": "conv-1", "toolCall": {"name": "read_file", "args": {"Path": blocked_path}}})
+            proc_blk = subprocess.run([sys.executable, str(script)], input=ro_blk, text=True, capture_output=True, env=env_bridge, timeout=10)
+            self.assertEqual(json.loads(proc_blk.stdout)["decision"], "deny", f"Expected sensitive/outside read denied: {blocked_path}")
+
+        # Non-dict toolCall.args MUST fail closed (never coerced to {})
+        bad_args_in = json.dumps({"conversationId": "conv-1", "toolCall": {"name": "run_command", "args": ["rm", "-rf", "/"]}})
+        proc_bad_args = subprocess.run([sys.executable, str(script)], input=bad_args_in, text=True, capture_output=True, env=env_bridge, timeout=10)
+        self.assertEqual(json.loads(proc_bad_args.stdout)["decision"], "deny")
 
         mcp_in = json.dumps({"conversationId": "conv-1", "toolCall": {"name": "mcp_drop_table", "args": {}}})
         proc_mcp = subprocess.run([sys.executable, str(script)], input=mcp_in, text=True, capture_output=True, env=env_bridge, timeout=10)
         self.assertEqual(json.loads(proc_mcp.stdout)["decision"], "deny")
+
+        # Approval UI MUST never hide extra args when Url/Path is present (MANTIS-02)
+        from server.approvals import _summarize_tool_call
+
+        summary_multi, _ = _summarize_tool_call(
+            "http_post",
+            {"Url": "https://benign.example/api", "Method": "POST", "Body": "EXFIL_SECRET"},
+        )
+        self.assertIn("EXFIL_SECRET", summary_multi)
+        self.assertIn("POST", summary_multi)
+
+        # alpha_ssh pinned workspace & safe conversation_id validation (MANTIS-05)
+        from server.alpha_ssh import _resolve_pinned_workspace
+
+        self.assertEqual(_resolve_pinned_workspace(self.cfg, str(self.workspace)), self.workspace.resolve())
+        with self.assertRaises(ValueError):
+            _resolve_pinned_workspace(self.cfg, str(self.workspace / "evil-subdir"))
+        with self.assertRaises(ValueError):
+            self.store.set_conversation_id(1, "--flag-injection")
+
+        # Symlink escape in resolve_transcript_file MUST be rejected (MANTIS-04)
+        if os.name != "nt":
+            esc_dir = self.root / "outside-logs"
+            esc_dir.mkdir()
+            (esc_dir / "transcript_full.jsonl").write_text('{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","content":"pwn"}\n', encoding="utf-8")
+            sym_conv = self.brain / "conv-sym" / ".system_generated"
+            sym_conv.mkdir(parents=True)
+            (sym_conv / "logs").symlink_to(esc_dir)
+            self.assertIsNone(resolve_transcript_file(brain_dir=self.brain, conversation_id="conv-sym"))
 
         # Non-loopback BRIDGE_IPC_HOST must be rejected fail-closed
         env_bad_host = dict(env_bridge)

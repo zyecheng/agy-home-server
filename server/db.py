@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import VALID_MIRROR_MODES
+from .transcript import is_safe_conversation_id
 
 SCHEMA_VERSION = 2
 
@@ -273,6 +274,8 @@ class BridgeStore:
             return [b for r in rows if (b := self._row_to_binding(r)) is not None]
 
     def set_conversation_id(self, binding_id: int, agy_conversation_id: str) -> None:
+        if not is_safe_conversation_id(agy_conversation_id):
+            raise ValueError(f"Unsafe conversation_id: {agy_conversation_id!r}")
         now = time.time()
         with self._lock, self._conn:
             self._conn.execute(

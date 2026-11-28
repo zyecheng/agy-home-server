@@ -192,7 +192,10 @@ def _read_bounded(resp: http.client.HTTPResponse, max_bytes: int) -> bytes:
 
 def validate_url_syntax(url: str) -> tuple[str, str, int, str]:
     """Validate URL scheme/syntax and return (scheme, host, port, request_target)."""
-    parsed = urlparse((url or "").strip())
+    raw = (url or "").strip()
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise SSRFError("URL contains disallowed whitespace or control characters")
+    parsed = urlparse(raw)
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https"):
         raise SSRFError(f"Unsupported URL scheme {parsed.scheme!r}; only http/https allowed")
