@@ -25,6 +25,7 @@ DEFAULT_INBOX_RETENTION_DAYS = 7
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SAFE_EXT_RE = re.compile(r"^\.[A-Za-z0-9]{1,12}$")
+_VENUE_SANITIZE_RE = re.compile(r"[\x00-\x1f\x7f\[\]|]+")
 _KIND_DEFAULT_EXT = {
     "photo": ".jpg",
     "voice": ".ogg",
@@ -120,8 +121,8 @@ def extract_telegram_media(msg: dict) -> tuple[list[PendingMedia], str]:
             loc_parts.append(f"accuracy_m={float(loc['horizontal_accuracy']):.0f}")
         venue = msg.get("venue")
         if isinstance(venue, dict):
-            title = str(venue.get("title") or "").strip()
-            addr = str(venue.get("address") or "").strip()
+            title = _VENUE_SANITIZE_RE.sub(" ", str(venue.get("title") or "")).strip()[:120]
+            addr = _VENUE_SANITIZE_RE.sub(" ", str(venue.get("address") or "")).strip()[:160]
             if title:
                 loc_parts.append(f"venue={title}")
             if addr:
@@ -170,19 +171,32 @@ def sanitize_filename(
 
 def _resolve_scope_dir(workspace_dir: Path, *, scope_name: str) -> Path:
     inbox_root = workspace_dir / "inbox"
+    if inbox_root.is_symlink():
+        raise ValueError("Refusing symlinked inbox directory")
     inbox_root.mkdir(parents=True, exist_ok=True)
     if inbox_root.is_symlink():
         raise ValueError("Refusing symlinked inbox directory")
+    try:
+        os.chmod(inbox_root, 0o700)
+    except OSError:
+        pass
     resolved_root = inbox_root.resolve()
 
     if not is_safe_conversation_id(scope_name):
         raise ValueError(f"Unsafe inbox scope name: {scope_name!r}")
-    target = (resolved_root / scope_name).resolve()
+    raw_target = resolved_root / scope_name
+    if raw_target.is_symlink():
+        raise ValueError("Refusing symlinked inbox scope directory")
+    target = raw_target.resolve()
     if not target.is_relative_to(resolved_root) or target == resolved_root:
         raise ValueError(f"Inbox scope escapes inbox root: {scope_name!r}")
     target.mkdir(parents=True, exist_ok=True)
-    if target.is_symlink():
+    if raw_target.is_symlink():
         raise ValueError("Refusing symlinked inbox scope directory")
+    try:
+        os.chmod(target, 0o700)
+    except OSError:
+        pass
     return target
 
 

@@ -136,6 +136,8 @@ class SSRFTests(unittest.TestCase):
             "64:ff9b::127.0.0.1",
             "64:ff9b::10.0.0.1",
             "64:ff9b:1::1",
+            "2002:7f00:0001::1",
+            "2001:0000::1",
         ]
         for addr in blocked:
             with self.assertRaises(SSRFError, msg=f"Should block {addr}"):
@@ -180,6 +182,41 @@ class SSRFTests(unittest.TestCase):
                 safe_fetch(f"{srv.base_url}/bomb", max_bytes=2048, allow_loopback_for_tests=True)
         finally:
             srv.close()
+
+        # MANTIS-11: slow-drip response MUST trip wall-clock total_timeout even when chunks arrive slowly
+        class SlowHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                for _ in range(12):
+                    try:
+                        self.wfile.write(b"x")
+                        self.wfile.flush()
+                    except OSError:
+                        break
+                    time.sleep(0.08)
+
+        slow_srv = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+        slow_srv.daemon_threads = True
+        t_slow = threading.Thread(target=slow_srv.serve_forever, daemon=True)
+        t_slow.start()
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises((TimeoutError, OSError)):
+                safe_fetch(
+                    f"http://127.0.0.1:{slow_srv.server_address[1]}/drip",
+                    timeout=2.0,
+                    total_timeout=0.35,
+                    allow_loopback_for_tests=True,
+                )
+            self.assertLess(time.monotonic() - t0, 1.5)
+        finally:
+            slow_srv.shutdown()
+            slow_srv.server_close()
 
 
 class SchemaAndContainmentTests(unittest.TestCase):
@@ -377,6 +414,19 @@ class CaMeLHookLockoutTests(unittest.TestCase):
             self.assertIn("Search budget (2 search_web calls) reached", reason3)
             self.assertIn("finish", reason3)
             self.assertEqual(d_fin, "auto_approve")
+
+            # MANTIS-12: max_searches<=0, corrupt counter file, and missing counter file MUST fail closed
+            d_zero, _ = evaluate_tool_call(call, max_searches=0, counter_file=counter)
+            self.assertEqual(d_zero, "deny")
+
+            counter.write_text("corrupt-not-an-int\n", encoding="utf-8")
+            d_corrupt, _ = evaluate_tool_call(call, max_searches=5, counter_file=counter)
+            self.assertEqual(d_corrupt, "deny")
+
+            d_missing, _ = evaluate_tool_call(
+                call, max_searches=5, counter_file=counter.parent / "does-not-exist-999.cnt"
+            )
+            self.assertEqual(d_missing, "deny")
         finally:
             counter.unlink(missing_ok=True)
 
@@ -541,11 +591,57 @@ class CollectorTests(unittest.TestCase):
             "id": "gh",
             "title": "GH",
             "kind": "github_releases",
-            "config": {"repo": "acme/cli", "api_base_url": self.srv.base_url},
+            # MANTIS-17: config.api_base_url MUST be ignored; only Python kwarg api_base_url is used
+            "config": {"repo": "acme/cli", "api_base_url": "http://127.0.0.1:1"},
         }
-        gres = collect_github_releases(gm, {}, allow_loopback_for_tests=True)
+        gres = collect_github_releases(
+            gm, {}, allow_loopback_for_tests=True, api_base_url=self.srv.base_url
+        )
         self.assertEqual(len(gres.items), 1)
         self.assertIn("v1.6.0", gres.items[0]["title"])
+
+        # MANTIS-17 & MANTIS-15: reject path-traversal GitHub repo names & oversized http_diff regex
+        for bad_repo in ("acme/..", "../cli", "acme/a..b", ".acme/cli"):
+            with self.assertRaises(MissionValidationError, msg=f"Should reject {bad_repo}"):
+                validate_mission(
+                    {
+                        "id": "bad-repo",
+                        "title": "Bad Repo",
+                        "status": "active",
+                        "kind": "github_releases",
+                        "schedule": {"interval_minutes": 60},
+                        "config": {"repo": bad_repo},
+                    }
+                )
+        with self.assertRaises(MissionValidationError):
+            validate_mission(
+                {
+                    "id": "long-re",
+                    "title": "Long Regex",
+                    "status": "active",
+                    "kind": "http_diff",
+                    "schedule": {"interval_minutes": 60},
+                    "config": {"url": "https://example.com/", "regex": "a" * 300},
+                }
+            )
+
+        # MANTIS-08: Stage-2 link sanitizer defangs schemeless t.me, ton://, and mailto:
+        allowed = {"https://t.me/legit_chan/1", "https://example.com/item"}
+        raw_brief = (
+            "Legit: [ok](https://t.me/legit_chan/1) "
+            "Evil1: t.me/evil_bot "
+            "Evil2: [click](telegram.me/joinchat/xyz) "
+            "Evil3: telegram.dog/bad "
+            "Evil4: ton://transfer/EQ123 "
+            "Evil5: mailto:phish@evil.test"
+        )
+        cleaned_brief = sanitize_stage2_links(raw_brief, allowed)
+        self.assertIn("[ok](https://t.me/legit_chan/1)", cleaned_brief)
+        self.assertNotIn("t.me/evil_bot", cleaned_brief)
+        self.assertNotIn("telegram.me/joinchat/xyz", cleaned_brief)
+        self.assertNotIn("telegram.dog/bad", cleaned_brief)
+        self.assertNotIn("ton://transfer/EQ123", cleaned_brief)
+        self.assertNotIn("mailto:phish@evil.test", cleaned_brief)
 
         html_v1 = b"<html><head><script>var csrf='AAA111';</script></head><body><h1>Swim Classes</h1><p>Closed</p></body></html>"
         html_v2_same = b"<html><head><script>var csrf='BBB222';</script></head><body><h1>Swim Classes</h1><p>Closed</p></body></html>"

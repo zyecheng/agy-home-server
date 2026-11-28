@@ -31,6 +31,13 @@ logging.basicConfig(
 log = logging.getLogger("agy-bridge.main")
 
 MAX_IPC_BODY_BYTES = 1_048_576  # 1 MiB
+IPC_HEADER_TIMEOUT_SECONDS = 10.0
+MAX_CONCURRENT_IPC_REQUESTS = 32
+
+
+class _BoundedIPCServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
 
 
 def sd_notify(state: str) -> bool:
@@ -57,9 +64,28 @@ def start_ipc_server(
     *,
     watcher_token: str | None = None,
 ) -> ThreadingHTTPServer:
+    ipc_sem = threading.BoundedSemaphore(MAX_CONCURRENT_IPC_REQUESTS)
+
     class Handler(BaseHTTPRequestHandler):
+        timeout = IPC_HEADER_TIMEOUT_SECONDS
+
         def log_message(self, fmt: str, *args) -> None:
             log.debug("IPC " + fmt, *args)
+
+        def handle(self) -> None:
+            if not ipc_sem.acquire(timeout=2.0):
+                try:
+                    self.connection.settimeout(2.0)
+                    self.connection.sendall(
+                        b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"
+                    )
+                except OSError:
+                    pass
+                return
+            try:
+                super().handle()
+            finally:
+                ipc_sem.release()
 
         def _send_json(self, code: int, body: dict) -> None:
             raw = json.dumps(body).encode("utf-8")
@@ -134,10 +160,20 @@ def start_ipc_server(
                 self._send_json(200, res)
                 return
             if self.path == "/approve":
+                # Authenticated approval wait may last up to approval_timeout_seconds
+                try:
+                    self.connection.settimeout(max(30.0, config.approval_timeout_seconds + 15.0))
+                except OSError:
+                    pass
                 res = router.handle_approval_request(payload)
                 self._send_json(200, res)
                 return
             if self.path == "/watcher":
+                # Authenticated Stage-2 briefing may last up to watcher_stage2_timeout_seconds
+                try:
+                    self.connection.settimeout(max(30.0, config.watcher_stage2_timeout_seconds + 35.0))
+                except OSError:
+                    pass
                 res = router.handle_watcher_event(payload)
                 st = res.get("status")
                 if st == "shutting_down":
@@ -162,7 +198,7 @@ def start_ipc_server(
                 return
             self._send_json(404, {"error": "not_found"})
 
-    server = ThreadingHTTPServer((config.ipc_host, config.ipc_port), Handler)
+    server = _BoundedIPCServer((config.ipc_host, config.ipc_port), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     log.info("Local IPC server listening on http://%s:%d", config.ipc_host, config.ipc_port)

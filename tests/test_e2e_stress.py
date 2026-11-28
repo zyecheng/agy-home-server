@@ -1004,7 +1004,7 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
                         "status": "active",
                         "kind": "github_releases",
                         "schedule": {"interval_minutes": 15},
-                        "config": {"repo": f"acme/repo{i}", "api_base_url": feed_base},
+                        "config": {"repo": f"acme/repo{i}"},
                         "notify": {"priority": "normal", "quiet_hours": {"disabled": True}, "target": {"chat_id": str(forum_chat_id), "thread_id": tid}},
                     }
                 )
@@ -1049,6 +1049,7 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
             }
             runner_env["BRIDGE_ENV_FILE"] = str(watcher_env_file)
             runner_env["WATCHER_ALLOW_LOOPBACK_FOR_TESTS"] = "1"
+            runner_env["WATCHER_GITHUB_API_BASE_URL_FOR_TESTS"] = feed_base
             runner_env["FAKE_AGY_BRAIN_DIR"] = str(self.bot.brain_dir)
 
             t0 = time.time()

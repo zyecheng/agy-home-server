@@ -9,18 +9,22 @@ import http.client
 import ipaddress
 import socket
 import ssl
+import time
 import zlib
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlparse
 
 DEFAULT_USER_AGENT = "agy-home-server-watcher/1.0 (+https://github.com/zyecheng/agy-home-server)"
 DEFAULT_TIMEOUT_SECONDS = 20.0
+DEFAULT_TOTAL_TIMEOUT_SECONDS = 30.0
 DEFAULT_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB
 DEFAULT_MAX_REDIRECTS = 5
 
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
 _NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
+_SIXTOFOUR = ipaddress.ip_network("2002::/16")
+_TEREDO = ipaddress.ip_network("2001::/32")
 
 
 class SSRFError(ValueError):
@@ -56,6 +60,10 @@ def validate_ip_address(raw_ip: str, *, allow_loopback: bool = False) -> ipaddre
     if isinstance(ip, ipaddress.IPv6Address):
         if ip in _NAT64_WELL_KNOWN or ip in _NAT64_LOCAL:
             raise SSRFError(f"Blocked NAT64 IPv6 address: {ip}")
+        if ip in _SIXTOFOUR or ip.sixtofour is not None:
+            raise SSRFError(f"Blocked 6to4 IPv6 address: {ip}")
+        if ip in _TEREDO or ip.teredo is not None:
+            raise SSRFError(f"Blocked Teredo IPv6 address: {ip}")
 
     if (
         not ip.is_global
@@ -146,7 +154,13 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
-def _read_bounded(resp: http.client.HTTPResponse, max_bytes: int) -> bytes:
+def _read_bounded(
+    resp: http.client.HTTPResponse,
+    max_bytes: int,
+    *,
+    deadline: float | None = None,
+    raw_sock: socket.socket | None = None,
+) -> bytes:
     raw_len = resp.getheader("Content-Length")
     if raw_len is not None:
         try:
@@ -160,6 +174,15 @@ def _read_bounded(resp: http.client.HTTPResponse, max_bytes: int) -> bytes:
     chunks: list[bytes] = []
     total = 0
     while True:
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("HTTP response exceeded total wall-clock deadline")
+            if raw_sock is not None:
+                try:
+                    raw_sock.settimeout(max(0.05, rem))
+                except OSError:
+                    pass
         chunk = resp.read(65536)
         if not chunk:
             break
@@ -221,15 +244,27 @@ def safe_fetch(
     *,
     headers: dict[str, str] | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    total_timeout: float | None = None,
     max_bytes: int = DEFAULT_MAX_BYTES,
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
     allow_loopback_for_tests: bool = False,
 ) -> FetchResult:
-    """Fetch a public HTTP(S) URL with IP-pinning on every redirect hop and strict size cap."""
+    """Fetch a public HTTP(S) URL with IP-pinning on every redirect hop, wall-clock deadline, and size cap."""
     current_url = url.strip()
     ssl_ctx = ssl.create_default_context()
+    eff_total = (
+        float(total_timeout)
+        if total_timeout is not None
+        else max(float(timeout), DEFAULT_TOTAL_TIMEOUT_SECONDS)
+    )
+    deadline = time.monotonic() + max(0.1, eff_total)
 
     for hop in range(max_redirects + 1):
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("HTTP fetch exceeded total wall-clock deadline")
+        hop_timeout = min(float(timeout), rem)
+
         scheme, host, port, target = validate_url_syntax(current_url)
         pinned_ip, _family = resolve_and_validate_host(
             host, port, allow_loopback=allow_loopback_for_tests
@@ -254,10 +289,10 @@ def safe_fetch(
         conn: http.client.HTTPConnection
         if scheme == "https":
             conn = _PinnedHTTPSConnection(
-                host, port, pinned_ip, timeout=timeout, context=ssl_ctx
+                host, port, pinned_ip, timeout=hop_timeout, context=ssl_ctx
             )
         else:
-            conn = _PinnedHTTPConnection(host, port, pinned_ip, timeout=timeout)
+            conn = _PinnedHTTPConnection(host, port, pinned_ip, timeout=hop_timeout)
 
         try:
             conn.request("GET", target, headers=req_headers)
@@ -285,7 +320,12 @@ def safe_fetch(
                     not_modified=True,
                 )
 
-            body = _read_bounded(resp, max_bytes=max_bytes)
+            body = _read_bounded(
+                resp,
+                max_bytes=max_bytes,
+                deadline=deadline,
+                raw_sock=conn.sock,
+            )
             return FetchResult(
                 status=status,
                 url=current_url,

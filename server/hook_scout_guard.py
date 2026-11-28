@@ -45,23 +45,31 @@ def _emit(decision: str, reason: str = "") -> int:
 
 def _consume_search_budget(max_searches: int, counter_file: Path) -> tuple[bool, int]:
     """Increment per-run search_web counter safely under tempdir; returns (allowed, count)."""
-    tmp_root = Path(tempfile.gettempdir()).resolve()
-    if counter_file.is_symlink() or not counter_file.parent.resolve().is_relative_to(tmp_root):
-        return False, max_searches
-
-    fd = os.open(
-        str(counter_file),
-        os.O_RDWR | os.O_CREAT | _O_NOFOLLOW | _O_NONBLOCK,
-        0o600,
-    )
+    if max_searches <= 0:
+        return False, 0
+    fd: int | None = None
     try:
+        tmp_root = Path(tempfile.gettempdir()).resolve()
+        if counter_file.is_symlink() or not counter_file.parent.resolve().is_relative_to(tmp_root):
+            return False, max_searches
+
+        fd = os.open(
+            str(counter_file),
+            os.O_RDWR | _O_NOFOLLOW | _O_NONBLOCK,
+        )
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return False, max_searches
         if fcntl is not None:
             fcntl.flock(fd, fcntl.LOCK_EX)
         raw = os.read(fd, 64).decode("utf-8", errors="replace").strip()
-        used = int(raw) if raw.isdigit() else 0
+        # Treat newly created empty file (size==0) as 0; fail closed on non-numeric corruption!
+        if raw == "" and st.st_size == 0:
+            used = 0
+        elif raw.isdigit():
+            used = int(raw)
+        else:
+            return False, max_searches
         if used >= max_searches:
             return False, used
         next_used = used + 1
@@ -72,12 +80,16 @@ def _consume_search_budget(max_searches: int, counter_file: Path) -> tuple[bool,
     except Exception:
         return False, max_searches
     finally:
-        if fcntl is not None:
+        if fd is not None:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except Exception:
+                    pass
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except Exception:
+                os.close(fd)
+            except OSError:
                 pass
-        os.close(fd)
 
 
 def evaluate_tool_call(
@@ -114,7 +126,13 @@ def evaluate_tool_call(
             if not isinstance(domain, str) or len(domain) > MAX_DOMAIN_CHARS:
                 return "deny", "Invalid search_web domain parameter."
 
-        if max_searches is not None and max_searches > 0 and counter_file is not None:
+        if max_searches is not None:
+            if max_searches <= 0 or counter_file is None:
+                return (
+                    "deny",
+                    "Search budget is zero or counter file is missing (fail-closed). "
+                    "Call `finish` immediately.",
+                )
             allowed, used = _consume_search_budget(max_searches, counter_file)
             if not allowed:
                 return (
@@ -134,18 +152,29 @@ def main() -> int:
     except Exception as exc:
         return _emit("deny", f"Scout guard parse error (fail-closed): {exc}")
 
-    raw_max = os.environ.get("AGY_SCOUT_MAX_SEARCHES", "").strip()
-    raw_counter = os.environ.get("AGY_SCOUT_COUNTER_FILE", "").strip()
-    max_searches: int | None = None
-    counter_file: Path | None = None
-    if raw_max.isdigit() and int(raw_max) > 0 and raw_counter:
-        max_searches = int(raw_max)
-        counter_file = Path(raw_counter)
+    try:
+        raw_max = os.environ.get("AGY_SCOUT_MAX_SEARCHES")
+        raw_counter = os.environ.get("AGY_SCOUT_COUNTER_FILE", "").strip()
+        max_searches: int | None = None
+        counter_file: Path | None = None
+        if raw_max is not None:
+            cleaned = raw_max.strip()
+            if not cleaned.isdigit() or not raw_counter:
+                return _emit(
+                    "deny",
+                    "Invalid AGY_SCOUT_MAX_SEARCHES or missing counter file (fail-closed).",
+                )
+            max_searches = int(cleaned)
+            counter_file = Path(raw_counter)
+        elif raw_counter:
+            return _emit("deny", "AGY_SCOUT_COUNTER_FILE set without AGY_SCOUT_MAX_SEARCHES (fail-closed).")
 
-    decision, reason = evaluate_tool_call(
-        payload, max_searches=max_searches, counter_file=counter_file
-    )
-    return _emit(decision, reason)
+        decision, reason = evaluate_tool_call(
+            payload, max_searches=max_searches, counter_file=counter_file
+        )
+        return _emit(decision, reason)
+    except Exception as exc:
+        return _emit("deny", f"Scout guard internal error (fail-closed): {exc}")
 
 
 if __name__ == "__main__":

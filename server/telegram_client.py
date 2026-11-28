@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -17,6 +19,17 @@ from datetime import datetime
 from .formatting import markdown_to_telegram_html
 
 log = logging.getLogger("agy-bridge.telegram")
+
+_MIME_SAFE_RE = re.compile(r"[\r\n\x00-\x1f\"\\]+")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prevent urllib from blindly following HTTP 3xx redirects to arbitrary hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            "<redacted>", code, f"Unexpected HTTP {code} redirect blocked", headers, fp
+        )
 
 
 class FileTooLargeError(ValueError):
@@ -69,6 +82,12 @@ class TelegramClient:
         self.token = token
         self.max_inline_chars = max_inline_chars
         self.api_base_url = api_base_url.rstrip("/")
+        self._opener = urllib.request.build_opener(_NoRedirectHandler())
+
+    def _redact_token(self, text: str) -> str:
+        if self.token and self.token in text:
+            return text.replace(self.token, "<redacted>")
+        return text
 
     @property
     def configured(self) -> bool:
@@ -80,12 +99,15 @@ class TelegramClient:
         last_exc: Exception | None = None
         for attempt in range(retries + 1):
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with self._opener.open(req, timeout=timeout) as resp:
                     parsed = json.loads(resp.read().decode("utf-8"))
                 if not isinstance(parsed, dict) or not parsed.get("ok", False):
-                    raise RuntimeError(f"Telegram API error: {parsed}")
+                    raise RuntimeError(self._redact_token(f"Telegram API error: {parsed}"))
                 return parsed
             except urllib.error.HTTPError as exc:
+                # Scrub bot token URL from propagated HTTPError before re-raising
+                exc.url = "<redacted>"
+                exc.filename = "<redacted>"
                 last_exc = exc
                 if exc.code == 429 and attempt < retries:
                     retry_after = 3
@@ -102,11 +124,17 @@ class TelegramClient:
                     time.sleep(1.5 * (attempt + 1))
                     continue
                 raise
+            except http.client.HTTPException as exc:
+                raise RuntimeError(
+                    self._redact_token(f"Telegram HTTP client error: {exc}")
+                ) from None
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 last_exc = exc
                 if attempt < retries:
                     time.sleep(1.5 * (attempt + 1))
                     continue
+                if isinstance(exc, urllib.error.URLError):
+                    raise urllib.error.URLError(self._redact_token(str(exc.reason))) from None
                 raise
         assert last_exc is not None
         raise last_exc
@@ -135,18 +163,27 @@ class TelegramClient:
         timeout: int = 40,
     ) -> dict:
         boundary = f"----AgyBridge{uuid.uuid4().hex}"
+        safe_file_field = _MIME_SAFE_RE.sub("", str(file_field or "document")) or "document"
+        safe_filename = (
+            _MIME_SAFE_RE.sub("_", str(filename or "file.bin").replace("/", "_")).strip("._")
+            or "file.bin"
+        )[:128]
+        safe_ctype = _MIME_SAFE_RE.sub("", str(content_type or "application/octet-stream"))
         chunks: list[bytes] = []
         for k, v in fields.items():
+            safe_k = _MIME_SAFE_RE.sub("", str(k))
+            if not safe_k:
+                continue
             chunks.append(f"--{boundary}\r\n".encode("utf-8"))
             chunks.append(
-                f'Content-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode("utf-8")
+                f'Content-Disposition: form-data; name="{safe_k}"\r\n\r\n{v}\r\n'.encode("utf-8")
             )
         chunks.append(f"--{boundary}\r\n".encode("utf-8"))
         chunks.append(
             (
-                f'Content-Disposition: form-data; name="{file_field}"; '
-                f'filename="{filename}"\r\n'
-                f"Content-Type: {content_type}\r\n\r\n"
+                f'Content-Disposition: form-data; name="{safe_file_field}"; '
+                f'filename="{safe_filename}"\r\n'
+                f"Content-Type: {safe_ctype}\r\n\r\n"
             ).encode("utf-8")
         )
         chunks.append(file_bytes)
@@ -265,7 +302,7 @@ class TelegramClient:
         url = f"{self.api_base_url}/file/bot{self.token}/{quoted}"
         req = urllib.request.Request(url, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with self._opener.open(req, timeout=timeout) as resp:
                 raw_len = resp.headers.get("Content-Length")
                 if raw_len is not None:
                     try:
@@ -291,8 +328,14 @@ class TelegramClient:
         except urllib.error.HTTPError as exc:
             # Never propagate raw URL containing bot token in exception text
             raise RuntimeError(f"Telegram file download failed with HTTP {exc.code}") from None
+        except http.client.HTTPException as exc:
+            raise RuntimeError(
+                self._redact_token(f"Telegram file download HTTP error: {exc}")
+            ) from None
         except urllib.error.URLError as exc:
-            raise RuntimeError(f"Telegram file download network error: {exc.reason}") from None
+            raise RuntimeError(
+                self._redact_token(f"Telegram file download network error: {exc.reason}")
+            ) from None
 
     def send_message(
         self,

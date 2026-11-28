@@ -39,6 +39,7 @@ from .schema import (
     list_missions,
     load_mission,
     load_safe_state,
+    mission_path,
     parse_iso_timestamp,
     pending_path,
     safe_read_json,
@@ -153,6 +154,8 @@ def is_in_quiet_hours(
 @contextlib.contextmanager
 def _file_lock(lock_file: Path, *, blocking: bool = False) -> Iterator[bool]:
     """Acquire an advisory flock; yields True if acquired, False if busy."""
+    if lock_file.parent.is_symlink():
+        raise MissionValidationError(f"Refusing symlink lock directory: {lock_file.parent}")
     lock_file.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
     acquired = False
@@ -435,9 +438,14 @@ class WatcherRunner:
                 mission, state, allow_loopback_for_tests=self.allow_loopback_for_tests
             )
         if kind == "github_releases":
-            return collect_github_releases(
-                mission, state, allow_loopback_for_tests=self.allow_loopback_for_tests
-            )
+            gh_kwargs: dict[str, Any] = {
+                "allow_loopback_for_tests": self.allow_loopback_for_tests,
+            }
+            if self.allow_loopback_for_tests:
+                test_gh_base = os.environ.get("WATCHER_GITHUB_API_BASE_URL_FOR_TESTS", "").strip()
+                if test_gh_base:
+                    gh_kwargs["api_base_url"] = test_gh_base
+            return collect_github_releases(mission, state, **gh_kwargs)
         if kind == "http_diff":
             return collect_http_diff(
                 mission, state, allow_loopback_for_tests=self.allow_loopback_for_tests
@@ -463,18 +471,22 @@ class WatcherRunner:
         """Process flush, lifecycle checks, and collection for one mission under per-mission flock."""
         now = time.time() if now_ts is None else now_ts
         mid = validate_mission_id(mission_id)
-        try:
-            mission = load_mission(self.config.missions_dir, mid, require_runnable=True)
-        except MissionValidationError as exc:
-            log.warning("Skipping invalid mission %s: %s", mid, exc)
-            return {"mission_id": mid, "outcome": "invalid", "detail": str(exc)}
-        if mission is None or mission["status"] != "active":
+        if not mission_path(self.config.missions_dir, mid).exists():
             return {"mission_id": mid, "outcome": "inactive"}
 
         lpath = state_lock_path(self.config.state_dir, mid)
         with _file_lock(lpath, blocking=False) as acquired:
             if not acquired:
                 return {"mission_id": mid, "outcome": "locked"}
+
+            # Load mission strictly INSIDE flock so concurrent /watch delete cannot race or resurrect state
+            try:
+                mission = load_mission(self.config.missions_dir, mid, require_runnable=True)
+            except MissionValidationError as exc:
+                log.warning("Skipping invalid mission %s: %s", mid, exc)
+                return {"mission_id": mid, "outcome": "invalid", "detail": str(exc)}
+            if mission is None or mission["status"] != "active":
+                return {"mission_id": mid, "outcome": "inactive"}
 
             state = load_safe_state(self.config.state_dir, mission)
             sfile = state_path(self.config.state_dir, mid)

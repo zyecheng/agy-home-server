@@ -10,6 +10,7 @@ import logging
 import os
 import queue
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -20,6 +21,7 @@ from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .config import BridgeConfig
+from .transcript import is_safe_conversation_id
 
 log = logging.getLogger("agy-bridge.runner")
 
@@ -179,6 +181,21 @@ class AgyRunner:
         )
 
     def _terminate_proc(self, proc: subprocess.Popen) -> None:
+        pid = getattr(proc, "pid", None)
+        if os.name != "nt" and isinstance(pid, int) and pid > 0:
+            try:
+                os.killpg(pid, signal.SIGTERM)
+                proc.wait(timeout=3)
+                return
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                    proc.wait(timeout=3)
+                    return
+                except Exception:
+                    pass
+            except Exception:
+                pass
         try:
             proc.terminate()
             proc.wait(timeout=3)
@@ -361,6 +378,8 @@ class AgyRunner:
             "--disable-slash-commands",
         ]
         if conversation_id:
+            if not is_safe_conversation_id(conversation_id):
+                raise ValueError(f"Unsafe conversation_id: {conversation_id!r}")
             cmd.extend(["--conversation", conversation_id])
         if self.config.agy_model:
             cmd.extend(["--model", self.config.agy_model])
@@ -401,6 +420,7 @@ class AgyRunner:
             encoding="utf-8",
             errors="replace",
             bufsize=1 if use_stream else -1,
+            start_new_session=(os.name != "nt"),
         )
         if on_process_start is not None:
             on_process_start(proc)
@@ -478,6 +498,8 @@ class AgyRunner:
         cwd.mkdir(parents=True, exist_ok=True)
         cmd = [self.config.agy_bin, "-p", slash_cmd]
         if conversation_id:
+            if not is_safe_conversation_id(conversation_id):
+                raise ValueError(f"Unsafe conversation_id: {conversation_id!r}")
             cmd.extend(["--conversation", conversation_id])
         env = build_scrubbed_env(self.config.agy_bin, bridge_origin=True)
         try:

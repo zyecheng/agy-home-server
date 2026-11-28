@@ -18,10 +18,11 @@ from typing import Any
 from .ssrf import validate_url_syntax
 
 MISSION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_.-]{1,100}$")
 HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SAFE_ERR_RE = re.compile(r"[^A-Za-z0-9_.:/\- ]+")
+MAX_HTTP_DIFF_REGEX_CHARS = 256
 
 VALID_STATUSES = ("scoping", "active", "paused", "archived")
 VALID_KINDS = ("rss", "github_releases", "http_diff", "web_scout")
@@ -56,6 +57,16 @@ class MissionValidationError(ValueError):
 
 def is_valid_mission_id(mission_id: str) -> bool:
     return bool(MISSION_ID_RE.match(mission_id or ""))
+
+
+def is_valid_github_repo(repo: str) -> bool:
+    """Validate GitHub 'owner/repo' rejecting path-traversal segments like '.' or '..'."""
+    if not GITHUB_REPO_RE.match(repo or ""):
+        return False
+    _owner, name = repo.split("/", 1)
+    if name in (".", "..") or ".." in name:
+        return False
+    return True
 
 
 def validate_mission_id(mission_id: str) -> str:
@@ -302,13 +313,18 @@ def validate_mission(
                 raise MissionValidationError(f"{kind} mission requires config.url")
             validate_url_syntax(url)
             if kind == "http_diff" and cfg.get("regex"):
+                raw_regex = str(cfg["regex"])
+                if len(raw_regex) > MAX_HTTP_DIFF_REGEX_CHARS:
+                    raise MissionValidationError(
+                        f"http_diff regex exceeds {MAX_HTTP_DIFF_REGEX_CHARS} chars"
+                    )
                 try:
-                    re.compile(str(cfg["regex"]))
+                    re.compile(raw_regex)
                 except re.error as exc:
                     raise MissionValidationError(f"Invalid http_diff regex: {exc}") from exc
         elif kind == "github_releases":
             repo = str(cfg.get("repo") or "").strip()
-            if not GITHUB_REPO_RE.match(repo):
+            if not is_valid_github_repo(repo):
                 raise MissionValidationError(
                     f"github_releases mission requires config.repo like 'owner/name' (got {repo!r})"
                 )
