@@ -18,7 +18,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "tar pack failed" }
 
     Write-Host "Uploading and extracting to ${TargetHost}:${RemoteDir}..."
-    ssh $TargetHost "mkdir -p $RemoteDir $RemoteDir/data $RemoteDir/data/backups $RemoteDir/watcher-ipc ~/alpha-assistant/.agents/skills/watch-missions ~/alpha-assistant/memory ~/alpha-assistant/inbox ~/alpha-assistant/watchers/missions ~/alpha-assistant/watchers/state ~/alpha-assistant/watchers/triggers ~/agy-scout-sandbox/.agents ~/.local/bin && chmod 700 $RemoteDir/data $RemoteDir/data/backups $RemoteDir/watcher-ipc ~/alpha-assistant/watchers/state ~/alpha-assistant/watchers/triggers"
+    ssh $TargetHost "mkdir -p $RemoteDir $RemoteDir/data $RemoteDir/data/backups $RemoteDir/watcher-ipc ~/alpha-assistant/.agents/skills/watch-missions ~/alpha-assistant/memory ~/alpha-assistant/inbox ~/alpha-assistant/watchers/missions ~/alpha-assistant/watchers/state ~/alpha-assistant/watchers/triggers ~/alpha-assistant/watchers/ledger ~/alpha-assistant/watchers/reports ~/agy-scout-sandbox/.agents ~/.local/bin && chmod 700 $RemoteDir/data $RemoteDir/data/backups $RemoteDir/watcher-ipc ~/alpha-assistant/watchers/state ~/alpha-assistant/watchers/triggers ~/alpha-assistant/watchers/ledger"
     if ($LASTEXITCODE -ne 0) { throw "SSH mkdir failed" }
 
     scp -q $TmpTar "${TargetHost}:${RemoteArchive}"

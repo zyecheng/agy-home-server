@@ -40,11 +40,18 @@ from server.watchers.collectors import (
     probe_url,
 )
 from server.watchers.health import run_health_check
+from server.watchers.ledger import (
+    append_ledger_items,
+    compute_bootstrap_cursor,
+    get_latest_ledger_seq,
+    read_ledger_entries,
+)
 from server.watchers.runner import WatcherRunner, is_in_quiet_hours
 from server.watchers.schema import (
     MAX_STATE_READ_BYTES,
     MissionValidationError,
     atomic_write_json,
+    ledger_path,
     load_mission,
     load_safe_state,
     mission_path,
@@ -1864,6 +1871,156 @@ class HealthAndRunnerLifecycleTests(unittest.TestCase):
                     srv.server_close()
                     store.close()
         finally:
+            tg.close()
+
+    def test_phase1_append_only_ledger_rotation_bootstrap_and_ledger_only_mode(self) -> None:
+        srv = _MockFeedServer()
+        tg = MockTelegramServer()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                ledger_dir = root / "alpha" / "watchers" / "ledger"
+
+                # 1. Monotonic seq, bounded rotation, and independent consumer cursors
+                batch1 = [{"id": f"i{i}", "title": f"Item {i}", "url": f"https://ex.test/{i}", "summary": "s"} for i in range(1, 5)]
+                app1, nxt1 = append_ledger_items(ledger_dir, "src-a", batch1, next_seq=1, max_lines=5)
+                self.assertEqual([e["seq"] for e in app1], [1, 2, 3, 4])
+                self.assertEqual(nxt1, 5)
+
+                # Even if caller passes stale next_seq=1, seq NEVER regresses below existing_max+1
+                batch2 = [{"id": f"i{i}", "title": f"Item {i}", "url": f"https://ex.test/{i}", "summary": "s"} for i in range(5, 9)]
+                app2, nxt2 = append_ledger_items(ledger_dir, "src-a", batch2, next_seq=1, max_lines=5)
+                self.assertEqual([e["seq"] for e in app2], [5, 6, 7, 8])
+                self.assertEqual(nxt2, 9)
+                self.assertEqual(get_latest_ledger_seq(ledger_dir, "src-a"), 8)
+
+                # Retained window kept newest 5 lines (seq 4..8); consumer at cursor 5 gets 6..8
+                all_retained = read_ledger_entries(ledger_dir, "src-a", after_seq=0)
+                self.assertEqual([e["seq"] for e in all_retained], [4, 5, 6, 7, 8])
+                delta = read_ledger_entries(ledger_dir, "src-a", after_seq=5)
+                self.assertEqual([e["seq"] for e in delta], [6, 7, 8])
+
+                # Bootstrap cursor modes: "all" -> 0, 0 -> latest_seq, 2 -> reads exact newest 2
+                self.assertEqual(compute_bootstrap_cursor(ledger_dir, "src-a", lookback="all"), 0)
+                self.assertEqual(compute_bootstrap_cursor(ledger_dir, "src-a", lookback=0), 8)
+                cur2 = compute_bootstrap_cursor(ledger_dir, "src-a", lookback=2)
+                self.assertEqual(
+                    [e["seq"] for e in read_ledger_entries(ledger_dir, "src-a", after_seq=cur2)],
+                    [7, 8],
+                )
+
+                # POSIX symlink & FIFO rejection on ledger reads
+                if os.name != "nt":
+                    outside = root / "secret.jsonl"
+                    outside.write_text('{"seq":1,"title":"pwn"}\n', encoding="utf-8")
+                    (ledger_dir / "sym-bad.jsonl").symlink_to(outside)
+                    with self.assertRaises(MissionValidationError):
+                        read_ledger_entries(ledger_dir, "sym-bad")
+                    os.mkfifo(ledger_dir / "fifo-bad.jsonl")
+                    with self.assertRaises(MissionValidationError):
+                        read_ledger_entries(ledger_dir, "fifo-bad")
+
+                # 2. Schema validation for notify.mode and cursors state sanitization
+                m_silent = validate_mission(
+                    {
+                        "id": "silent-feed",
+                        "title": "Silent Feed",
+                        "status": "active",
+                        "kind": "rss",
+                        "schedule": {"interval_minutes": 15},
+                        "config": {"url": f"{srv.base_url}/silent.xml"},
+                        "notify": {"mode": "ledger_only", "target": {"chat_id": "111", "thread_id": 0}},
+                    }
+                )
+                self.assertEqual(m_silent["schema_version"], 2)
+                self.assertEqual(m_silent["notify"]["mode"], "ledger_only")
+                self.assertIsNone(m_silent["notify"]["target"])
+
+                with self.assertRaises(MissionValidationError):
+                    validate_mission(
+                        {
+                            "id": "bad-mode",
+                            "title": "Bad",
+                            "status": "scoping",
+                            "kind": "rss",
+                            "notify": {"mode": "sms"},
+                        }
+                    )
+
+                # 3. Silent ledger_only producer runs with 0 /watcher IPC & 0 Telegram messages
+                rss_body = b"""<?xml version="1.0"?><rss version="2.0"><channel>
+                  <item><guid>s1</guid><title>Silent 1</title><link>https://ex.test/s1</link><description>d1</description></item>
+                  <item><guid>s2</guid><title>Silent 2</title><link>https://ex.test/s2</link><description>d2</description></item>
+                </channel></rss>"""
+                srv.routes["/silent.xml"] = (200, {"ETag": '"etag-s1"'}, rss_body)
+
+                cfg = self._make_config(root, token=tg.expected_token, api_base_url=tg.base_url)
+                cfg.watcher_missions_dir.mkdir(parents=True, exist_ok=True)
+                atomic_write_json(
+                    mission_path(cfg.watcher_missions_dir, "silent-feed"),
+                    cfg.watcher_missions_dir,
+                    m_silent,
+                )
+                w_tok = ensure_ipc_token(cfg.watcher_token_path)
+                wcfg = WatcherRuntimeConfig(
+                    ipc_host="127.0.0.1",
+                    ipc_port=1,  # Unreachable port proves ZERO /watcher IPC calls happen!
+                    watcher_token_path=cfg.watcher_token_path,
+                    timezone_name="America/Los_Angeles",
+                    quiet_start="00:00",
+                    quiet_end="23:59",
+                    max_daily_web_scouts=5,
+                    agy_bin="agy",
+                    agy_model="",
+                    agy_brain_dir=root / "brain",
+                    scout_sandbox_dir=root / "scout",
+                    missions_dir=cfg.watcher_missions_dir,
+                    state_dir=cfg.watcher_state_dir,
+                    triggers_dir=cfg.watcher_triggers_dir,
+                    ledger_dir=cfg.watcher_ledger_dir,
+                )
+                wrunner = WatcherRunner(wcfg, allow_loopback_for_tests=True)
+                res1 = wrunner.run_single_mission("silent-feed", now_ts=1795800000.0)
+                self.assertEqual(res1["outcome"], "ledger_appended")
+                self.assertEqual(res1["items"], 2)
+                self.assertEqual(res1["ledger_seq"], 2)
+                self.assertEqual(tg.sent_messages, [])
+
+                entries = read_ledger_entries(cfg.watcher_ledger_dir, "silent-feed")
+                self.assertEqual([e["title"] for e in entries], ["Silent 1", "Silent 2"])
+
+                # Second tick with ETag 304 -> no_change, zero duplicate ledger entries
+                res2 = wrunner.run_single_mission("silent-feed", now_ts=1795803600.0, force=True)
+                self.assertEqual(res2["outcome"], "no_change")
+                self.assertEqual(len(read_ledger_entries(cfg.watcher_ledger_dir, "silent-feed")), 2)
+
+                # cursors state validation in load_safe_state
+                atomic_write_json(
+                    state_path(cfg.watcher_state_dir, "silent-feed"),
+                    cfg.watcher_state_dir,
+                    {"ledger_next_seq": 3, "cursors": {"src-a": 12, "../evil": 5, "src-b": True}},
+                )
+                st_safe = load_safe_state(cfg.watcher_state_dir, m_silent)
+                self.assertEqual(st_safe["ledger_next_seq"], 3)
+                self.assertEqual(st_safe["cursors"], {"src-a": 12, "src-b": 0})
+
+                # Deleting mission removes its ledger file too
+                store = BridgeStore(cfg.db_path)
+                router = BridgeRouter(
+                    cfg,
+                    store,
+                    AgyRunner(cfg),
+                    TelegramClient(tg.expected_token, api_base_url=tg.base_url),
+                )
+                status_txt = router._format_mission_status("silent-feed")
+                self.assertIn("Mode: ledger_only", status_txt)
+                self.assertIn("Ledger seq: 2", status_txt)
+                ok_del, _msg, _dt = router._delete_mission("silent-feed")
+                self.assertTrue(ok_del)
+                self.assertFalse(ledger_path(cfg.watcher_ledger_dir, "silent-feed").exists())
+                store.close()
+        finally:
+            srv.close()
             tg.close()
 
 

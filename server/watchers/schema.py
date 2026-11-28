@@ -27,6 +27,7 @@ MAX_HTTP_DIFF_REGEX_CHARS = 256
 VALID_STATUSES = ("scoping", "active", "paused", "archived")
 VALID_KINDS = ("rss", "github_releases", "http_diff", "web_scout")
 VALID_PRIORITIES = ("normal", "urgent")
+VALID_NOTIFY_MODES = ("telegram", "ledger_only")
 VALID_EFFORTS = ("low", "medium", "high")
 VALID_ENTITY_OUTCOMES = ("delivered", "suppressed")
 EFFORT_IDLE_TIMEOUTS: dict[str, int] = {"low": 120, "medium": 180, "high": 240}
@@ -143,6 +144,11 @@ def state_lock_path(state_dir: Path, mission_id: str) -> Path:
 def trigger_path(triggers_dir: Path, mission_id: str) -> Path:
     mid = validate_mission_id(mission_id)
     return _ensure_contained_path(triggers_dir, f"{mid}.req")
+
+
+def ledger_path(ledger_dir: Path, mission_id: str) -> Path:
+    mid = validate_mission_id(mission_id)
+    return _ensure_contained_path(ledger_dir, f"{mid}.jsonl")
 
 
 def safe_read_json(
@@ -359,6 +365,11 @@ def validate_mission(
                 cfg["max_searches"] = ms
 
     notify = data.get("notify") if isinstance(data.get("notify"), dict) else {}
+    notify_mode = str(notify.get("mode") or "telegram").strip().lower()
+    if notify_mode not in VALID_NOTIFY_MODES:
+        raise MissionValidationError(
+            f"Invalid notify.mode {notify_mode!r}; expected {VALID_NOTIFY_MODES}"
+        )
     priority = str(notify.get("priority") or "normal").strip()
     if priority not in VALID_PRIORITIES:
         raise MissionValidationError(
@@ -411,8 +422,10 @@ def validate_mission(
         else []
     )
 
+    raw_ver = data.get("schema_version")
+    schema_version = 2 if raw_ver == 2 or notify_mode != "telegram" else 1
     out = dict(data)
-    out["schema_version"] = 1
+    out["schema_version"] = schema_version
     out["id"] = mid
     out["title"] = title[:MAX_TOPIC_TITLE_CHARS]
     out["status"] = status
@@ -423,9 +436,10 @@ def validate_mission(
     out["relevance_criteria"] = str(data.get("relevance_criteria") or "").strip()
     out["exclusions"] = exclusions[:25]
     out["notify"] = {
+        "mode": notify_mode,
         "priority": priority,
         "quiet_hours": qh,
-        "target": norm_target,
+        "target": None if notify_mode == "ledger_only" else norm_target,
     }
     out["lifecycle"] = {
         "expires_at": str(expires_at) if expires_at is not None else None,
@@ -452,6 +466,8 @@ def default_state(mission: dict[str, Any], *, now: float | None = None) -> dict[
         "seen_ids": [],
         "known_entities": [],
         "pending_count": 0,
+        "ledger_next_seq": 1,
+        "cursors": {},
     }
 
 
@@ -529,6 +545,17 @@ def load_safe_state(state_dir: Path, mission: dict[str, Any]) -> dict[str, Any]:
     merged["consecutive_failures"] = _safe_int(raw.get("consecutive_failures"), 0)
     merged["failure_alerted"] = bool(raw.get("failure_alerted") is True)
     merged["pending_count"] = min(MAX_PENDING_ITEMS, _safe_int(raw.get("pending_count"), 0))
+    merged["ledger_next_seq"] = max(1, _safe_int(raw.get("ledger_next_seq"), 1))
+
+    raw_cursors = raw.get("cursors")
+    if isinstance(raw_cursors, dict):
+        clean_cursors: dict[str, int] = {}
+        for ck, cv in raw_cursors.items():
+            if len(clean_cursors) >= 32:
+                break
+            if isinstance(ck, str) and is_valid_mission_id(ck):
+                clean_cursors[ck] = _safe_int(cv, 0)
+        merged["cursors"] = clean_cursors
 
     raw_err = raw.get("last_error")
     merged["last_error"] = (

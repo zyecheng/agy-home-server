@@ -72,12 +72,16 @@ def _is_hard_denied_read_target(resolved: Path, alpha_ws: Path, repo_root: Path)
     if norm == "/proc" or norm.startswith("/proc/"):
         return "Reading /proc is blocked during bridge sessions."
 
-    # Raw Stage-1 untrusted pending caches MUST never enter interactive Alpha context (CaMeL)
+    # Raw Stage-1 untrusted pending caches and ledgers MUST never enter interactive Alpha context (CaMeL)
     state_dir = (alpha_ws / "watchers" / "state").resolve()
     if resolved == state_dir or (
         resolved.is_relative_to(state_dir) and resolved.name.endswith(".pending.json")
     ):
         return "Reading raw watcher pending caches is blocked by CaMeL isolation."
+
+    ledger_dir = (alpha_ws / "watchers" / "ledger").resolve()
+    if resolved == ledger_dir or resolved.is_relative_to(ledger_dir):
+        return "Reading raw watcher ledgers is blocked by CaMeL isolation."
 
     # Bridge secrets, SQLite DB, IPC tokens, and Antigravity OAuth credentials
     repo_res = repo_root.resolve()

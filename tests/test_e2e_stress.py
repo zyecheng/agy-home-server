@@ -1039,6 +1039,20 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
                 )
                 atomic_write_json(mission_path(missions_dir, m["id"]), missions_dir, m)
 
+            # Also seed 1 silent ledger_only producer (0 LLM, 0 Telegram messages, writes ledger/*.jsonl!)
+            m_silent = validate_mission(
+                {
+                    "id": "stress-silent-0",
+                    "title": "Silent Ledger Stress",
+                    "status": "active",
+                    "kind": "rss",
+                    "schedule": {"interval_minutes": 15},
+                    "config": {"url": f"{feed_base}/rss/0.xml"},
+                    "notify": {"mode": "ledger_only", "priority": "normal", "quiet_hours": {"disabled": True}},
+                }
+            )
+            atomic_write_json(mission_path(missions_dir, m_silent["id"]), missions_dir, m_silent)
+
             # 3. Run 2 CONCURRENT watcher_runner.py processes (flock contention!) + 8 concurrent interactive DMs!
             watcher_env_file = self.root / "watcher-ipc" / "watcher.env"
             self.assertTrue(watcher_env_file.exists(), "bot.py did not export watcher-ipc/watcher.env")
@@ -1103,11 +1117,19 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
             self.assertTrue(ok, "Interactive DMs did not finish during watcher stress")
 
             # Verify delivered watcher briefs:
-            # 25 missions total minus 2 NO_ALERT missions (stress-rss-7 and stress-scout-4) = 23 briefs!
+            # 25 Telegram missions minus 2 NO_ALERT (stress-rss-7 and stress-scout-4) = 23 briefs;
+            # stress-silent-0 (ledger_only) MUST emit 0 Telegram messages while populating its ledger!
             watcher_msgs = [
                 m for m in self.tg.sent_messages[before_stress:] if m["chat_id"] == forum_chat_id
             ]
             self.assertEqual(len(watcher_msgs), 23, f"Expected 23 briefs (25 - 2 NO_ALERT), got {len(watcher_msgs)}")
+            from server.watchers.ledger import read_ledger_entries
+
+            ledger_dir = self.bot.workspace / "watchers" / "ledger"
+            silent_entries = read_ledger_entries(ledger_dir, "stress-silent-0")
+            self.assertEqual(len(silent_entries), 1, f"Expected 1 ledger entry for silent producer, got {silent_entries}")
+            rss0_entries = read_ledger_entries(ledger_dir, "stress-rss-0")
+            self.assertEqual(len(rss0_entries), 1, f"Expected 1 ledger entry for telegram producer, got {rss0_entries}")
             # Every watcher brief MUST disable link previews & strip injected evil/tg:// links!
             for wm in watcher_msgs:
                 self.assertEqual(wm["link_preview_options"], {"is_disabled": True})

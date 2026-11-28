@@ -227,8 +227,15 @@ class WatcherRuntimeConfig:
     missions_dir: Path
     state_dir: Path
     triggers_dir: Path
+    ledger_dir: Path | None = None
     max_concurrent_fast: int = 4
     max_concurrent_scouts: int = 2
+
+    @property
+    def resolved_ledger_dir(self) -> Path:
+        if self.ledger_dir is not None:
+            return self.ledger_dir
+        return self.state_dir.parent / "ledger"
 
     @classmethod
     def from_env(
@@ -260,6 +267,7 @@ class WatcherRuntimeConfig:
         missions_dir = Path(get("WATCHER_MISSIONS_DIR", str(alpha_ws / "watchers" / "missions")))
         state_dir = Path(get("WATCHER_STATE_DIR", str(alpha_ws / "watchers" / "state")))
         triggers_dir = Path(get("WATCHER_TRIGGERS_DIR", str(alpha_ws / "watchers" / "triggers")))
+        ledger_dir = Path(get("WATCHER_LEDGER_DIR", str(alpha_ws / "watchers" / "ledger")))
         max_concurrent_fast = max(
             1, min(16, _parse_int(get("WATCHER_MAX_CONCURRENT_FAST", "4"), 4))
         )
@@ -286,6 +294,7 @@ class WatcherRuntimeConfig:
             missions_dir=missions_dir,
             state_dir=state_dir,
             triggers_dir=triggers_dir,
+            ledger_dir=ledger_dir,
             max_concurrent_fast=max_concurrent_fast,
             max_concurrent_scouts=max_concurrent_scouts,
         )
@@ -366,6 +375,14 @@ class BridgeConfig:
     def watcher_triggers_dir(self) -> Path:
         return self.alpha_workspace / "watchers" / "triggers"
 
+    @property
+    def watcher_ledger_dir(self) -> Path:
+        return self.alpha_workspace / "watchers" / "ledger"
+
+    @property
+    def watcher_reports_dir(self) -> Path:
+        return self.alpha_workspace / "watchers" / "reports"
+
     def export_watcher_env(self) -> Path:
         """Atomically export non-secret watcher runtime settings into watcher-ipc/watcher.env (0600)."""
         ipc_dir = self.resolved_watcher_ipc_dir
@@ -394,6 +411,7 @@ class BridgeConfig:
             f"WATCHER_MISSIONS_DIR={self.watcher_missions_dir}",
             f"WATCHER_STATE_DIR={self.watcher_state_dir}",
             f"WATCHER_TRIGGERS_DIR={self.watcher_triggers_dir}",
+            f"WATCHER_LEDGER_DIR={self.watcher_ledger_dir}",
         ]
         _write_0600_atomic(self.watcher_env_path, "\n".join(lines) + "\n")
         return self.watcher_env_path

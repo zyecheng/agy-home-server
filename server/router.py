@@ -61,6 +61,7 @@ from .watchers.schema import (
     MissionValidationError,
     atomic_write_json,
     iso_now_utc,
+    ledger_path,
     list_missions,
     load_mission,
     load_safe_state,
@@ -1252,6 +1253,10 @@ class BridgeRouter:
                     pending_path(self.config.watcher_state_dir, mid),
                     self.config.watcher_state_dir,
                 )
+                self._safe_unlink(
+                    ledger_path(self.config.watcher_ledger_dir, mid),
+                    self.config.watcher_ledger_dir,
+                )
             finally:
                 if lock_fd is not None:
                     try:
@@ -1329,7 +1334,7 @@ class BridgeRouter:
         lines = [
             f"Mission: {mission['title']} ({mission['id']})",
             f"Status: {mission['status']} | Kind: {mission['kind']} | Cadence: every {iv}m",
-            f"Priority: {notify.get('priority', 'normal')} | Quiet hours: {qh_str}",
+            f"Mode: {notify.get('mode', 'telegram')} | Priority: {notify.get('priority', 'normal')} | Quiet hours: {qh_str}",
         ]
         cfg = mission.get("config") or {}
         if mission["kind"] == "web_scout":
@@ -1368,7 +1373,7 @@ class BridgeRouter:
                 f"Last run: {_format_ts(float(st.get('last_run_at') or 0), self.config.timezone_name)}",
                 f"Next run: {_format_ts(float(st.get('next_run_at') or 0), self.config.timezone_name) if mission['status'] == 'active' else '-'}",
                 f"Last notified: {_format_ts(float(st.get('last_notified_at') or 0), self.config.timezone_name)}",
-                f"Tracked entities: {ent_str} | Seen IDs: {len(st.get('seen_ids') or [])} | Pending: {int(st.get('pending_count') or 0)}",
+                f"Tracked entities: {ent_str} | Seen IDs: {len(st.get('seen_ids') or [])} | Pending: {int(st.get('pending_count') or 0)} | Ledger seq: {max(0, int(st.get('ledger_next_seq') or 1) - 1)}",
                 f"Failures: {int(st.get('consecutive_failures') or 0)} | Last error: {st.get('last_error') or 'none'}",
             ]
         )
@@ -2145,6 +2150,8 @@ class BridgeRouter:
             return {"status": "delivered"}
 
         # event_type == "delta": Ephemeral Stage-2 Judge with AGY_WATCHER_BRIEFING=1 (0 tools)
+        if str((mission.get("notify") or {}).get("mode") or "telegram") == "ledger_only":
+            return {"status": "suppressed"}
         items = payload.get("items")
         if not isinstance(items, list) or not items:
             return {"status": "error", "error": "empty_items"}

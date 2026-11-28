@@ -29,6 +29,7 @@ from .collectors import (
     collect_rss,
     collect_web_scout,
 )
+from .ledger import append_ledger_items
 from .schema import (
     MAX_KNOWN_ENTITIES,
     MAX_PENDING_ITEMS,
@@ -589,7 +590,39 @@ class WatcherRunner:
             if collected.last_hash:
                 state["last_hash"] = collected.last_hash
 
+            notify_mode = str((mission.get("notify") or {}).get("mode") or "telegram")
+
             if collected.items:
+                # Always append deduplicated items to the mission's append-only ledger first
+                _appended, new_next_seq = append_ledger_items(
+                    self.config.resolved_ledger_dir,
+                    mid,
+                    collected.items,
+                    next_seq=int(state.get("ledger_next_seq") or 1),
+                )
+                state["ledger_next_seq"] = new_next_seq
+
+                # Silent producer mode: commit directly to state/ledger with 0 LLM & 0 Telegram calls
+                if notify_mode == "ledger_only":
+                    state["seen_ids"] = _append_seen_ids(
+                        list(state.get("seen_ids") or []), collected.new_seen_ids
+                    )
+                    state["known_entities"] = _append_entities(
+                        list(state.get("known_entities") or []), collected.new_entities
+                    )
+                    state["pending_count"] = 0
+                    state["next_flush_at"] = 0.0
+                    state["consecutive_failures"] = 0
+                    state["last_error"] = ""
+                    self._maybe_notify_recovery(mid, state)
+                    atomic_write_json(sfile, self.config.state_dir, state)
+                    return {
+                        "mission_id": mid,
+                        "outcome": "ledger_appended",
+                        "items": len(collected.items),
+                        "ledger_seq": new_next_seq - 1,
+                    }
+
                 # Two-phase durability: persist deduplicated pending items BEFORE calling POST /watcher
                 merged_items = _dedupe_items(existing_pending["items"], collected.items)
                 merged_seen = _append_seen_ids(
@@ -625,11 +658,12 @@ class WatcherRunner:
             state["last_error"] = ""
             self._maybe_notify_recovery(mid, state)
 
-            # 4. 30-day check-in (when silent for checkin_after_days and outside quiet hours)
+            # 4. 30-day check-in (when silent for checkin_after_days and outside quiet hours; skipped for ledger_only)
             checkin_days = int((mission.get("lifecycle") or {}).get("checkin_after_days") or 0)
             last_checkin = float(state.get("last_checkin_at") or now)
             if (
-                checkin_days > 0
+                notify_mode != "ledger_only"
+                and checkin_days > 0
                 and (now - last_checkin) >= checkin_days * 86400
                 and not is_in_quiet_hours(
                     mission,

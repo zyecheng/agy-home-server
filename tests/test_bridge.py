@@ -861,6 +861,7 @@ class BridgeTestCase(unittest.TestCase):
         env_bridge["ALPHA_WORKSPACE"] = str(self.workspace)
         for ok_path in (
             str(self.workspace / "watchers" / "missions" / "demo.json"),
+            str(self.workspace / "watchers" / "reports" / "demo.md"),
             str(self.workspace / "inbox" / "conv-1" / "photo.jpg"),
             str(self.workspace / ".agents" / "skills" / "watch-missions" / "SKILL.md"),
             "memory/notes.md",
@@ -877,6 +878,8 @@ class BridgeTestCase(unittest.TestCase):
             str(repo_root / "watcher-ipc" / "watcher.token"),
             str(self.workspace / "watchers" / "state" / "demo.pending.json"),
             str(self.workspace / "watchers" / "state"),
+            str(self.workspace / "watchers" / "ledger" / "demo.jsonl"),
+            str(self.workspace / "watchers" / "ledger"),
             "/tmp/outside-workspace.txt",
         ):
             ro_blk = json.dumps({"conversationId": "conv-1", "toolCall": {"name": "read_file", "args": {"Path": blocked_path}}})
