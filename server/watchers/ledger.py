@@ -7,16 +7,22 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
+import time
 from pathlib import Path
 from typing import Any
 
 from .schema import (
+    LOOKBACK_DAYS_RE,
     MissionValidationError,
+    VALID_EVENT_KINDS,
+    VALID_TRUST_LEVELS,
     _atomic_write_bytes,
     _verify_direct_child,
     iso_now_utc,
     ledger_path,
+    parse_iso_timestamp,
     validate_mission_id,
 )
 
@@ -75,6 +81,11 @@ def _parse_ledger_lines(raw: bytes) -> list[dict[str, Any]]:
         seq = obj.get("seq")
         if isinstance(seq, bool) or not isinstance(seq, int) or seq <= 0:
             continue
+        # Backward-compatible taint & event_kind defaults for pre-v2.1 ledger entries
+        if obj.get("trust_level") not in VALID_TRUST_LEVELS:
+            obj["trust_level"] = "untrusted_external"
+        if obj.get("event_kind") not in VALID_EVENT_KINDS:
+            obj["event_kind"] = "item"
         entries.append(obj)
     entries.sort(key=lambda e: int(e["seq"]))
     return entries
@@ -122,10 +133,12 @@ def compute_bootstrap_cursor(
     mission_id: str,
     *,
     lookback: int | str = 10,
+    now_ts: float | None = None,
 ) -> int:
     """Compute initial consumer cursor_seq for a new downstream subscription.
 
     - lookback == "all" or lookback < 0 -> 0 (process all retained ledger history)
+    - lookback == "7d" / "30d" -> cursor positioned before earliest entry within last N days
     - lookback == 0 -> latest_seq (strictly future items only)
     - lookback > 0 -> cursor positioned to read the newest `lookback` entries
     """
@@ -133,10 +146,22 @@ def compute_bootstrap_cursor(
     if not entries:
         return 0
     if isinstance(lookback, str):
-        if lookback.strip().lower() == "all":
+        clean_lb = lookback.strip().lower()
+        if clean_lb == "all":
             return 0
+        m_days = LOOKBACK_DAYS_RE.match(clean_lb)
+        if m_days:
+            days = max(1, min(365, int(m_days.group(1))))
+            cutoff = (time.time() if now_ts is None else float(now_ts)) - (days * 86400.0)
+            prev_seq = 0
+            for ent in entries:
+                ets = parse_iso_timestamp(str(ent.get("ts") or ""))
+                if ets is not None and ets >= cutoff:
+                    return prev_seq
+                prev_seq = int(ent["seq"])
+            return int(entries[-1]["seq"])
         try:
-            n = int(lookback.strip())
+            n = int(clean_lb)
         except ValueError:
             n = 10
     else:
@@ -177,6 +202,8 @@ def append_ledger_items(
     *,
     next_seq: int = 1,
     ts: str | None = None,
+    trust_level: str = "untrusted_external",
+    event_kind: str = "item",
     max_lines: int = MAX_LEDGER_LINES,
     max_bytes: int = MAX_LEDGER_BYTES,
 ) -> tuple[list[dict[str, Any]], int]:
@@ -204,6 +231,8 @@ def append_ledger_items(
     if not valid_items:
         return [], cur_seq
 
+    safe_trust = trust_level if trust_level in VALID_TRUST_LEVELS else "untrusted_external"
+    safe_kind = event_kind if event_kind in VALID_EVENT_KINDS else "item"
     stamp = ts or iso_now_utc()
     new_entries: list[dict[str, Any]] = []
     for it in valid_items:
@@ -211,6 +240,8 @@ def append_ledger_items(
             "seq": cur_seq,
             "ts": stamp,
             "source_id": mid,
+            "trust_level": safe_trust,
+            "event_kind": safe_kind,
             "item_id": str(it.get("id") or "")[:128],
             "key": str(it.get("key") or "")[:80],
             "title": str(it.get("title") or "")[:200],

@@ -58,6 +58,7 @@ from server.watchers.schema import (
     load_safe_state,
     mission_path,
     pending_path,
+    report_history_dir,
     report_path,
     report_prev_path,
     safe_read_json,
@@ -2550,6 +2551,216 @@ class HealthAndRunnerLifecycleTests(unittest.TestCase):
                     srv.server_close()
                     store.close()
         finally:
+            tg.close()
+
+    def test_v2_1_prior_art_refinements_taint_health_history_lens_and_ignore_regex(self) -> None:
+        feed = _MockFeedServer()
+        tg = MockTelegramServer()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                ledger_dir = root / "alpha" / "watchers" / "ledger"
+
+                # 1. Ledger trust_level + event_kind + 7d/30d duration lookback + legacy default compat
+                now_ts = 1795824000.0  # 2026-11-28T00:00:00Z
+                append_ledger_items(
+                    ledger_dir,
+                    "src-time",
+                    [{"id": "old", "title": "Old 20d", "url": "https://ex.test/old", "summary": "s"}],
+                    ts="2026-11-08T00:00:00Z",
+                    trust_level="untrusted_external",
+                    event_kind="item",
+                )
+                append_ledger_items(
+                    ledger_dir,
+                    "src-time",
+                    [{"id": "mid", "title": "Mid 5d", "url": "https://ex.test/mid", "summary": "s"}],
+                    ts="2026-11-23T00:00:00Z",
+                    trust_level="trusted_user",
+                    event_kind="synthesis_summary",
+                )
+                append_ledger_items(
+                    ledger_dir,
+                    "src-time",
+                    [{"id": "new", "title": "New 1d", "url": "https://ex.test/new", "summary": "s"}],
+                    ts="2026-11-27T00:00:00Z",
+                )
+                entries = read_ledger_entries(ledger_dir, "src-time")
+                self.assertEqual(entries[0]["trust_level"], "untrusted_external")
+                self.assertEqual(entries[0]["event_kind"], "item")
+                self.assertEqual(entries[1]["trust_level"], "trusted_user")
+                self.assertEqual(entries[1]["event_kind"], "synthesis_summary")
+
+                c_7d = compute_bootstrap_cursor(ledger_dir, "src-time", lookback="7d", now_ts=now_ts)
+                self.assertEqual([e["item_id"] for e in read_ledger_entries(ledger_dir, "src-time", after_seq=c_7d)], ["mid", "new"])
+                c_30d = compute_bootstrap_cursor(ledger_dir, "src-time", lookback="30d", now_ts=now_ts)
+                self.assertEqual(len(read_ledger_entries(ledger_dir, "src-time", after_seq=c_30d)), 3)
+
+                # 2. ChangeDetection.io ignore_regex strips rotating timestamps/banners before hashing
+                feed.routes["/noisy"] = (200, {"Content-Type": "text/html"}, b"<html><body>Updated: 12:00:01 | Session: AAA | Status: CLOSED</body></html>")
+                hm_ign = validate_mission(
+                    {
+                        "id": "noisy-portal",
+                        "title": "Noisy Portal",
+                        "status": "active",
+                        "kind": "http_diff",
+                        "config": {
+                            "url": f"{feed.base_url}/noisy",
+                            "ignore_regex": r"(Updated:\s*[0-9:]+|Session:\s*[A-Z]+)",
+                        },
+                    }
+                )
+                h1 = collect_http_diff(hm_ign, {}, allow_loopback_for_tests=True)
+                self.assertEqual(len(h1.items), 1)
+                feed.routes["/noisy"] = (200, {"Content-Type": "text/html"}, b"<html><body>Updated: 19:45:22 | Session: ZZZ | Status: CLOSED</body></html>")
+                h2 = collect_http_diff(hm_ign, {"last_hash": h1.last_hash}, allow_loopback_for_tests=True)
+                self.assertTrue(h2.not_modified)
+                feed.routes["/noisy"] = (200, {"Content-Type": "text/html"}, b"<html><body>Updated: 19:50:00 | Session: QQQ | Status: OPEN</body></html>")
+                h3 = collect_http_diff(hm_ign, {"last_hash": h1.last_hash}, allow_loopback_for_tests=True)
+                self.assertFalse(h3.not_modified)
+                self.assertEqual(len(h3.items), 1)
+
+                with self.assertRaises(MissionValidationError):
+                    validate_mission(
+                        {
+                            "id": "bad-ign",
+                            "title": "Bad",
+                            "status": "active",
+                            "kind": "http_diff",
+                            "config": {"url": "https://ex.test/", "ignore_regex": "x" * 300},
+                        }
+                    )
+
+                # 3. min_new_events, [upstream_health], decision_lens, corroboration, & 5-version report history
+                cfg = self._make_config(root, token=tg.expected_token, api_base_url=tg.base_url, ipc_port=0)
+                ipc_tok = ensure_ipc_token(cfg.ipc_token_path)
+                w_tok = ensure_ipc_token(cfg.watcher_token_path)
+                store = BridgeStore(cfg.db_path)
+                store.get_or_create_binding("telegram", "111", 0, "private", str(cfg.alpha_workspace))
+
+                cfg.watcher_missions_dir.mkdir(parents=True, exist_ok=True)
+                m_ok = validate_mission(
+                    {"id": "src-healthy", "title": "Healthy", "status": "active", "kind": "rss", "config": {"url": "https://ex.test/h.xml"}, "notify": {"mode": "ledger_only"}}
+                )
+                m_bad = validate_mission(
+                    {"id": "src-failing", "title": "Failing", "status": "active", "kind": "rss", "config": {"url": "https://ex.test/f.xml"}, "notify": {"mode": "ledger_only"}}
+                )
+                m_syn = validate_mission(
+                    {
+                        "id": "lens-radar",
+                        "title": "Lens Radar",
+                        "status": "active",
+                        "kind": "synthesis",
+                        "schedule": {"trigger": "on_upstream_delta", "min_cooldown_minutes": 15},
+                        "config": {
+                            "sources": ["src-healthy", "src-failing"],
+                            "bootstrap_lookback": "7d",
+                            "min_new_events": 2,
+                            "decision_lens": "Evaluate as a 3 GB Linux home-server operator",
+                            "report": {"enabled": True, "max_chars": 8000},
+                        },
+                        "notify": {"mode": "telegram", "quiet_hours": {"disabled": True}},
+                    }
+                )
+                for m in (m_ok, m_bad, m_syn):
+                    atomic_write_json(mission_path(cfg.watcher_missions_dir, m["id"]), cfg.watcher_missions_dir, m)
+                # Mark src-failing as degraded (3 consecutive failures)
+                atomic_write_json(
+                    state_path(cfg.watcher_state_dir, "src-failing"),
+                    cfg.watcher_state_dir,
+                    {"consecutive_failures": 3, "last_error": "http_status_503", "last_run_at": 100.0},
+                )
+
+                captured_prompts: list[str] = []
+                rev_num = [0]
+
+                class _CapLensRunner:
+                    def run_prompt(self, prompt: str, **_kwargs) -> AgyResult:
+                        captured_prompts.append(prompt)
+                        rev_num[0] += 1
+                        out = {
+                            "status": "updated",
+                            "brief_md": f"Update rev {rev_num[0]} [Sig](https://ex.test/s1)",
+                            "report_changed": True,
+                            "updated_report_md": f"# Lens Radar Rev {rev_num[0]}\n- [Sig](https://ex.test/s1)\n",
+                        }
+                        return AgyResult(conversation_id="", status="SUCCESS", response="", structured_output=out)
+
+                router = BridgeRouter(
+                    cfg, store, _CapLensRunner(), TelegramClient(tg.expected_token, api_base_url=tg.base_url)  # type: ignore[arg-type]
+                )
+                srv = start_ipc_server(cfg, router, ipc_tok, watcher_token=w_tok)
+                port = srv.server_address[1]
+                try:
+                    wcfg = WatcherRuntimeConfig(
+                        ipc_host="127.0.0.1",
+                        ipc_port=port,
+                        watcher_token_path=cfg.watcher_token_path,
+                        timezone_name="America/Los_Angeles",
+                        quiet_start="23:00",
+                        quiet_end="08:00",
+                        max_daily_web_scouts=5,
+                        agy_bin="agy",
+                        agy_model="",
+                        agy_brain_dir=root / "brain",
+                        scout_sandbox_dir=root / "scout",
+                        missions_dir=cfg.watcher_missions_dir,
+                        state_dir=cfg.watcher_state_dir,
+                        triggers_dir=cfg.watcher_triggers_dir,
+                        ledger_dir=cfg.watcher_ledger_dir,
+                    )
+                    wrunner = WatcherRunner(wcfg, allow_loopback_for_tests=True)
+
+                    # Only 1 item -> below min_new_events=2 -> 0 LLM calls!
+                    append_ledger_items(
+                        cfg.watcher_ledger_dir,
+                        "src-healthy",
+                        [{"id": "s1", "title": "Sig 1", "url": "https://ex.test/s1", "summary": "first"}],
+                    )
+                    r_below = wrunner.run_single_mission("lens-radar", now_ts=time.time())
+                    self.assertEqual(r_below["outcome"], "below_min_events")
+                    self.assertEqual(len(captured_prompts), 0)
+
+                    # 2nd item arrives -> meets min_new_events=2 -> fires with [upstream_health], decision_lens, corroboration & default sections
+                    append_ledger_items(
+                        cfg.watcher_ledger_dir,
+                        "src-healthy",
+                        [{"id": "s2", "title": "Sig 2", "url": "https://ex.test/s2", "summary": "second"}],
+                    )
+                    r_ok = wrunner.run_single_mission("lens-radar", now_ts=time.time())
+                    self.assertEqual(r_ok["outcome"], "delivered")
+                    self.assertEqual(len(captured_prompts), 1)
+                    p0 = captured_prompts[0]
+                    self.assertIn("Decision lens (role & decision question): Evaluate as a 3 GB Linux home-server operator", p0)
+                    self.assertIn("[upstream_health]", p0)
+                    self.assertIn("src-failing: DEGRADED (status=active, consecutive_failures=3, err=http_status_503)", p0)
+                    self.assertIn("Corroboration rule:", p0)
+                    self.assertIn("Current Snapshot / Shortlist", p0)
+                    self.assertIn("Recent Changelog", p0)
+
+                    # 7 total revisions -> rolling .history/<id>/ retains strictly latest 5 snapshots
+                    for i in range(6):
+                        append_ledger_items(
+                            cfg.watcher_ledger_dir,
+                            "src-healthy",
+                            [{"id": f"x{i}", "title": f"Extra {i}", "url": "https://ex.test/s1", "summary": "upd"}],
+                        )
+                        wrunner.run_single_mission("lens-radar", now_ts=time.time() + (i + 1) * 3600, force=True)
+                    hdir = report_history_dir(cfg.watcher_reports_dir, "lens-radar")
+                    snaps = sorted(hdir.glob("*.md"))
+                    self.assertEqual(len(snaps), 5)
+
+                    # Delete synthesis mission cleans up report, .prev.md, AND .history/<id>/
+                    ok_del, _msg, _dt = router._delete_mission("lens-radar")
+                    self.assertTrue(ok_del)
+                    self.assertFalse(report_path(cfg.watcher_reports_dir, "lens-radar").exists())
+                    self.assertFalse(hdir.exists())
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    store.close()
+        finally:
+            feed.close()
             tg.close()
 
 

@@ -443,6 +443,7 @@ def collect_http_diff(
     cfg = mission.get("config") or {}
     url = str(cfg.get("url") or "").strip()
     pattern = str(cfg.get("regex") or "").strip()
+    ignore_pattern = str(cfg.get("ignore_regex") or "").strip()
     keywords = [str(k).strip() for k in (cfg.get("match_keywords") or []) if str(k).strip()]
 
     req_headers = {"Accept": "text/html, application/json, text/plain;q=0.9"}
@@ -468,6 +469,14 @@ def collect_http_diff(
 
     decoded = resp.body.decode("utf-8", errors="replace")
     normalized = normalize_html_text(decoded)
+    if ignore_pattern and len(ignore_pattern) <= 256:
+        cleaned_prefix = re.sub(
+            ignore_pattern,
+            " ",
+            normalized[:MAX_HTTP_DIFF_REGEX_SCAN_CHARS],
+            flags=re.IGNORECASE,
+        )
+        normalized = _WS_RE.sub(" ", cleaned_prefix + normalized[MAX_HTTP_DIFF_REGEX_SCAN_CHARS:]).strip()
     if pattern:
         scan_text = normalized[:MAX_HTTP_DIFF_REGEX_SCAN_CHARS]
         flat: list[str] = []

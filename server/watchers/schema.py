@@ -22,6 +22,7 @@ MISSION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_.-]{1,100}$")
 HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+LOOKBACK_DAYS_RE = re.compile(r"^(\d{1,3})d$", re.IGNORECASE)
 _SAFE_ERR_RE = re.compile(r"[^A-Za-z0-9_.:/\- ]+")
 MAX_HTTP_DIFF_REGEX_CHARS = 256
 
@@ -32,6 +33,15 @@ VALID_NOTIFY_MODES = ("telegram", "ledger_only")
 VALID_TRIGGERS = ("interval", "cron", "on_upstream_delta")
 VALID_EFFORTS = ("low", "medium", "high")
 VALID_ENTITY_OUTCOMES = ("delivered", "suppressed")
+VALID_TRUST_LEVELS = ("untrusted_external", "trusted_user")
+VALID_EVENT_KINDS = ("item", "synthesis_summary", "action_result")
+DEFAULT_REPORT_SECTIONS = (
+    "Current Snapshot / Shortlist",
+    "Open Questions",
+    "Ruled Out",
+    "Recent Changelog",
+)
+MAX_REPORT_HISTORY_VERSIONS = 5
 EFFORT_IDLE_TIMEOUTS: dict[str, int] = {"low": 120, "medium": 180, "high": 240}
 DEFAULT_MAX_SEARCHES = 5
 MAX_SEARCHES_CAP = 15
@@ -166,6 +176,23 @@ def report_path(reports_dir: Path, mission_id: str) -> Path:
 def report_prev_path(reports_dir: Path, mission_id: str) -> Path:
     mid = validate_mission_id(mission_id)
     return _ensure_contained_path(reports_dir, f"{mid}.prev.md")
+
+
+def report_history_dir(reports_dir: Path, mission_id: str) -> Path:
+    """Return validated rolling history directory `reports/.history/<id>` without traversing symlinks."""
+    mid = validate_mission_id(mission_id)
+    if reports_dir.is_symlink():
+        raise MissionValidationError(f"Refusing symlink reports directory: {reports_dir}")
+    hist_root = reports_dir / ".history"
+    if hist_root.is_symlink():
+        raise MissionValidationError(f"Refusing symlink history directory: {hist_root}")
+    target = hist_root / mid
+    if target.is_symlink():
+        raise MissionValidationError(f"Refusing symlink report history dir: {target}")
+    resolved_base = reports_dir.resolve()
+    if not target.resolve().is_relative_to(resolved_base):
+        raise MissionValidationError(f"Report history escapes reports dir: {target}")
+    return target
 
 
 def safe_read_json(
@@ -417,6 +444,16 @@ def validate_mission(
                     re.compile(raw_regex)
                 except re.error as exc:
                     raise MissionValidationError(f"Invalid http_diff regex: {exc}") from exc
+            if kind == "http_diff" and cfg.get("ignore_regex"):
+                raw_ign = str(cfg["ignore_regex"])
+                if len(raw_ign) > MAX_HTTP_DIFF_REGEX_CHARS:
+                    raise MissionValidationError(
+                        f"http_diff ignore_regex exceeds {MAX_HTTP_DIFF_REGEX_CHARS} chars"
+                    )
+                try:
+                    re.compile(raw_ign)
+                except re.error as exc:
+                    raise MissionValidationError(f"Invalid http_diff ignore_regex: {exc}") from exc
         elif kind == "github_releases":
             repo = str(cfg.get("repo") or "").strip()
             if not is_valid_github_repo(repo):
@@ -509,23 +546,44 @@ def validate_mission(
             raw_lb = cfg.get("bootstrap_lookback", 10)
             if isinstance(raw_lb, str) and raw_lb.strip().lower() == "all":
                 cfg["bootstrap_lookback"] = "all"
+            elif isinstance(raw_lb, str) and LOOKBACK_DAYS_RE.match(raw_lb.strip()):
+                m_d = LOOKBACK_DAYS_RE.match(raw_lb.strip())
+                assert m_d is not None
+                days = int(m_d.group(1))
+                if not (1 <= days <= 365):
+                    raise MissionValidationError(
+                        "synthesis config.bootstrap_lookback duration must be 1d..365d"
+                    )
+                cfg["bootstrap_lookback"] = f"{days}d"
             elif isinstance(raw_lb, bool):
                 raise MissionValidationError(
-                    "synthesis config.bootstrap_lookback must be 'all' or an integer 0..500"
+                    "synthesis config.bootstrap_lookback must be 'all', '<N>d', or an integer 0..500"
                 )
             else:
                 try:
                     lb_int = int(raw_lb)
                 except (TypeError, ValueError) as exc:
                     raise MissionValidationError(
-                        "synthesis config.bootstrap_lookback must be 'all' or an integer 0..500"
+                        "synthesis config.bootstrap_lookback must be 'all', '<N>d', or an integer 0..500"
                     ) from exc
                 if not (0 <= lb_int <= 500):
                     raise MissionValidationError(
-                        "synthesis config.bootstrap_lookback must be between 0 and 500 (or 'all')"
+                        "synthesis config.bootstrap_lookback must be between 0 and 500 (or 'all' / '<N>d')"
                     )
                 cfg["bootstrap_lookback"] = lb_int
 
+            raw_min_ev = cfg.get("min_new_events", 1)
+            if isinstance(raw_min_ev, bool):
+                raise MissionValidationError("synthesis config.min_new_events must be an integer")
+            try:
+                min_ev = int(raw_min_ev)
+            except (TypeError, ValueError) as exc:
+                raise MissionValidationError("synthesis config.min_new_events must be an integer") from exc
+            if not (1 <= min_ev <= 50):
+                raise MissionValidationError("synthesis config.min_new_events must be between 1 and 50")
+            cfg["min_new_events"] = min_ev
+
+            cfg["decision_lens"] = str(cfg.get("decision_lens") or "").strip()[:400]
             cfg["analysis_goal"] = str(cfg.get("analysis_goal") or "").strip()[:1000]
             cfg["emit_to_ledger"] = bool(cfg.get("emit_to_ledger", True))
 

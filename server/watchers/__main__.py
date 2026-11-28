@@ -14,7 +14,7 @@ from pathlib import Path
 from ..config import WatcherRuntimeConfig, load_ipc_client_settings, post_bridge_ipc, resolve_env_file
 from .collectors import probe_url
 from .graph import validate_graph
-from .schema import MissionValidationError, list_missions, load_mission, write_trigger_file
+from .schema import LOOKBACK_DAYS_RE, MissionValidationError, list_missions, load_mission, write_trigger_file
 
 
 def _cmd_topic(args: argparse.Namespace) -> int:
@@ -151,7 +151,7 @@ def main(argv: list[str] | None = None) -> int:
     rep_p.add_argument(
         "--lookback",
         default="all",
-        help="History window: 'all' (full retained ledger) or integer count (default: all)",
+        help="History window: 'all', '<N>d' (e.g. '7d', '30d'), or integer count (default: all)",
     )
     rep_p.add_argument(
         "--trigger",
@@ -250,7 +250,11 @@ def main(argv: list[str] | None = None) -> int:
         repo_root = Path(__file__).resolve().parent.parent.parent
         env_file = resolve_env_file(repo_root)
         cfg = WatcherRuntimeConfig.from_env(env_file, repo_root=repo_root)
-        lb: int | str = "all" if str(ns.lookback).strip().lower() == "all" else int(ns.lookback)
+        lb_raw = str(ns.lookback).strip().lower()
+        if lb_raw == "all" or LOOKBACK_DAYS_RE.match(lb_raw):
+            lb: int | str = lb_raw
+        else:
+            lb = int(lb_raw)
         try:
             cursors = reset_synthesis_cursors(
                 cfg.missions_dir,

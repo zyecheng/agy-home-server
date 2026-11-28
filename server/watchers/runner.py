@@ -552,6 +552,44 @@ class WatcherRunner:
 
         return non_empty, proposed_cursors, initialized_cursors, total
 
+    def _collect_upstream_health(self, mission: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        """Collect Dagster-style freshness & failure metadata for subscribed upstream sources."""
+        cfg = mission.get("config") or {}
+        sources = [str(s).strip() for s in (cfg.get("sources") or []) if str(s).strip()]
+        health: dict[str, dict[str, Any]] = {}
+        for src in sources:
+            try:
+                um = load_mission(self.config.missions_dir, src, require_runnable=False)
+            except MissionValidationError as exc:
+                health[src] = {
+                    "status": "invalid",
+                    "consecutive_failures": 0,
+                    "last_run_at": 0.0,
+                    "last_error": _sanitize_error_code(exc),
+                    "degraded": True,
+                }
+                continue
+            if um is None:
+                health[src] = {
+                    "status": "missing",
+                    "consecutive_failures": 0,
+                    "last_run_at": 0.0,
+                    "last_error": "mission_not_found",
+                    "degraded": True,
+                }
+                continue
+            ust = load_safe_state(self.config.state_dir, um)
+            failures = int(ust.get("consecutive_failures") or 0)
+            status = str(um.get("status") or "unknown")
+            health[src] = {
+                "status": status,
+                "consecutive_failures": failures,
+                "last_run_at": float(ust.get("last_run_at") or 0.0),
+                "last_error": str(ust.get("last_error") or "")[:120],
+                "degraded": (status != "active") or (failures >= FAILURE_ALERT_THRESHOLD),
+            }
+        return health
+
     def _run_synthesis_mission_locked(
         self,
         mission: dict[str, Any],
@@ -609,6 +647,12 @@ class WatcherRunner:
             atomic_write_json(sfile, self.config.state_dir, state)
             return {"mission_id": mid, "outcome": "no_change"}
 
+        min_new_events = max(1, min(50, int((mission.get("config") or {}).get("min_new_events") or 1)))
+        if not force and total_selected < min_new_events:
+            if initialized_cursors:
+                atomic_write_json(sfile, self.config.state_dir, state)
+            return {"mission_id": mid, "outcome": "below_min_events", "items": total_selected}
+
         if (
             not force
             and notify_mode != "ledger_only"
@@ -624,11 +668,13 @@ class WatcherRunner:
                 atomic_write_json(sfile, self.config.state_dir, state)
             return {"mission_id": mid, "outcome": "quiet_held", "items": total_selected}
 
+        upstream_health = self._collect_upstream_health(mission)
         code, body = self._post_watcher(
             {
                 "mission_id": mid,
                 "event_type": "synthesis_delta",
                 "source_deltas": selected_by_source,
+                "upstream_health": upstream_health,
             }
         )
         delivery_status = str(body.get("status") or "")
@@ -647,6 +693,8 @@ class WatcherRunner:
                         mid,
                         [ledger_entry],
                         next_seq=int(state.get("ledger_next_seq") or 1),
+                        trust_level="untrusted_external",
+                        event_kind="synthesis_summary",
                     )
                     state["ledger_next_seq"] = new_next_seq
             self._maybe_notify_recovery(mid, state)
