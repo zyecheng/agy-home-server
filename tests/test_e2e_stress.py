@@ -965,9 +965,41 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
                 ),
                 timeout=10.0,
             )
-            self.assertTrue(ok, f"Mission Topic Turn 1 failed: {self.tg.sent_messages[before_t1:]}")
+            self.assertTrue(ok, f"Planning Topic Turn 1 failed: {self.tg.sent_messages[before_t1:]}")
+            self.assertEqual(self.tg.created_topics[0]["name"], "Plan: MV Piano Lessons")
 
-            # /watch status, /watch pause, /watch archive inside the topic (no [id] needed!)
+            # Promote the unbound Planning Topic in-place via `topic bind` (editForumTopic -> Watch: ...)
+            missions_dir = self.bot.workspace / "watchers" / "missions"
+            missions_dir.mkdir(parents=True, exist_ok=True)
+            piano_m = validate_mission(
+                {
+                    "id": "mv-piano-lessons",
+                    "title": "MV Piano Lessons",
+                    "status": "scoping",
+                    "kind": "web_scout",
+                    "config": {"queries": ["piano mv"]},
+                    "notify": {"mode": "telegram"},
+                }
+            )
+            atomic_write_json(mission_path(missions_dir, "mv-piano-lessons"), missions_dir, piano_m)
+            from server.config import post_bridge_ipc
+
+            c_bind, b_bind = post_bridge_ipc(
+                "127.0.0.1",
+                self.bot.ipc_port,
+                self.bot.token_path,
+                "/watcher/topic",
+                {"action": "bind", "mission_id": "mv-piano-lessons", "thread_id": created_tid},
+            )
+            self.assertEqual(c_bind, 200, b_bind)
+            self.assertTrue(
+                any(
+                    e["message_thread_id"] == created_tid and e["name"] == "Watch: MV Piano Lessons"
+                    for e in self.tg.edited_topics
+                )
+            )
+
+            # /watch status, /watch pause, /watch archive inside the bound topic (no [id] needed!)
             self.tg.push_message(chat_id=forum_chat_id, chat_type="supergroup", thread_id=created_tid, text="/watch status")
             self.tg.push_message(chat_id=forum_chat_id, chat_type="supergroup", thread_id=created_tid, text="/watch archive")
             ok = self.tg.wait_for(
@@ -978,8 +1010,6 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
             self.assertTrue(ok, f"/watch status/archive failed: {self.tg.sent_messages}")
 
             # 2. Seed 25 active missions (8 RSS + 6 GitHub + 6 HTML + 5 web_scout) across Mission Topics
-            missions_dir = self.bot.workspace / "watchers" / "missions"
-            missions_dir.mkdir(parents=True, exist_ok=True)
             total_missions = 25
             for i in range(8):
                 tid = 600 + i
@@ -1403,6 +1433,32 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
             self.assertEqual(p_rep.returncode, 0, p_rep.stderr)
             rep_v2 = safe_read_text(report_path(reports_dir, "dag-synth-1"), reports_dir) or ""
             self.assertIn("Living Research Report (Rev 2)", rep_v2)
+
+            # CLI 1-shot dry-run preview against live bridge IPC (posts preview, mutates 0 files!)
+            cli_env = dict(os.environ)
+            cli_env["BRIDGE_ENV_FILE"] = str(self.bot.env_file)
+            cli_env["BRIDGE_IPC_PORT"] = str(self.bot.ipc_port)
+            cli_env["BRIDGE_IPC_TOKEN_PATH"] = str(self.bot.token_path)
+            before_dr = len(self.tg.sent_messages)
+            p_dr = subprocess.run(
+                [sys.executable, "-m", "server.watchers", "dry-run", "dag-synth-1", "--thread-id", "701"],
+                cwd=str(REPO_ROOT),
+                env=cli_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(p_dr.returncode, 0, p_dr.stderr)
+            dr_json = json.loads(p_dr.stdout)
+            self.assertTrue(dr_json["ok"])
+            self.assertTrue(dr_json["posted"])
+            self.assertNotIn("brief_md", dr_json)
+            self.assertTrue(
+                any(
+                    m["thread_id"] == 701 and "[Dry-Run Preview: DAG Synthesis 1" in m["text"]
+                    for m in self.tg.sent_messages[before_dr:]
+                )
+            )
 
             rc = self.bot.stop(timeout=15.0)
             self.assertEqual(rc, 0)

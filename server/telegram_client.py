@@ -466,6 +466,18 @@ class TelegramClient:
             retries=1,
         )
 
+    def edit_forum_topic(self, chat_id: str | int, thread_id: int, name: str) -> dict:
+        """Rename an existing Forum Topic in-place (enforces 128-char Telegram limit)."""
+        clean_name = (name or "Watch Mission").strip()[:128] or "Watch Mission"
+        if not self.configured:
+            return {"ok": True, "dry_run": True}
+        return self._api_json(
+            "editForumTopic",
+            {"chat_id": int(chat_id), "message_thread_id": int(thread_id), "name": clean_name},
+            timeout=15,
+            retries=1,
+        )
+
     def close_forum_topic(self, chat_id: str | int, thread_id: int) -> dict:
         if not self.configured:
             return {"ok": True, "dry_run": True}

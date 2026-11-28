@@ -20,15 +20,33 @@ from .schema import MissionValidationError, list_missions, load_mission, write_t
 def _cmd_topic(args: argparse.Namespace) -> int:
     repo_root = Path(__file__).resolve().parent.parent.parent
     url_host, ipc_port, token_path, _timeout = load_ipc_client_settings(repo_root)
-    payload: dict[str, object] = {"action": args.action}
-    if args.action == "create":
+    action_map = {
+        "plan-create": "plan_create",
+        "plan-close": "plan_close",
+    }
+    action = action_map.get(args.action, args.action)
+    payload: dict[str, object] = {"action": action}
+    if action in ("create", "plan_create"):
         payload["title"] = args.title
         if args.request:
             payload["initial_request"] = args.request
         if args.questions:
             payload["opening_questions"] = args.questions
-        if args.kind:
+        if action == "create" and getattr(args, "kind", ""):
             payload["kind"] = args.kind
+    elif action == "bind":
+        payload["mission_id"] = args.id
+        payload["thread_id"] = args.thread_id
+        if args.chat_id:
+            payload["chat_id"] = args.chat_id
+        if args.title:
+            payload["title"] = args.title
+    elif action == "plan_close":
+        payload["thread_id"] = args.thread_id
+        if args.chat_id:
+            payload["chat_id"] = args.chat_id
+        if args.summary:
+            payload["summary"] = args.summary
     else:
         payload["mission_id"] = args.id
         if getattr(args, "force", False):
@@ -52,6 +70,31 @@ def main(argv: list[str] | None = None) -> int:
 
     topic_p = sub.add_parser("topic", help="Manage Mission Forum Topics via Bridge IPC")
     topic_sub = topic_p.add_subparsers(dest="action", required=True)
+
+    pc_p = topic_sub.add_parser(
+        "plan-create",
+        help="Create an unbound Planning Topic (mission_id=NULL) for DAG scoping",
+    )
+    pc_p.add_argument("--title", required=True)
+    pc_p.add_argument("--request", default="")
+    pc_p.add_argument("--questions", default="")
+
+    b_p = topic_sub.add_parser(
+        "bind",
+        help="Bind an unbound Planning Topic in-place to a mission and rename it",
+    )
+    b_p.add_argument("--id", required=True)
+    b_p.add_argument("--thread-id", type=int, required=True)
+    b_p.add_argument("--chat-id", default="")
+    b_p.add_argument("--title", default="")
+
+    pcl_p = topic_sub.add_parser(
+        "plan-close",
+        help="Close an unbound Planning Topic after spawning multiple child Mission Topics",
+    )
+    pcl_p.add_argument("--thread-id", type=int, required=True)
+    pcl_p.add_argument("--chat-id", default="")
+    pcl_p.add_argument("--summary", default="")
 
     c_p = topic_sub.add_parser("create", help="Create a Mission Forum Topic and draft mission")
     c_p.add_argument("--title", required=True)
@@ -114,6 +157,20 @@ def main(argv: list[str] | None = None) -> int:
         "--trigger",
         action="store_true",
         help="Also queue an immediate background watcher run",
+    )
+
+    dr_p = sub.add_parser(
+        "dry-run",
+        help="Run a 1-shot 0-tool synthesis preview without advancing cursors or writing reports",
+    )
+    dr_p.add_argument("id", help="Synthesis mission ID")
+    dr_p.add_argument("--lookback", type=int, default=10, help="Latest entries per upstream source (1..25)")
+    dr_p.add_argument("--chat-id", default="", help="Optional forum chat_id to post preview into")
+    dr_p.add_argument("--thread-id", type=int, default=0, help="Optional topic thread_id to post preview into")
+    dr_p.add_argument(
+        "--include-output",
+        action="store_true",
+        help="Include sanitized brief/report text in JSON stdout (for local CLI inspection)",
     )
 
     ns = parser.parse_args(argv)
@@ -220,6 +277,28 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         return 0
+    if ns.cmd == "dry-run":
+        repo_root = Path(__file__).resolve().parent.parent.parent
+        url_host, ipc_port, token_path, _timeout = load_ipc_client_settings(repo_root)
+        payload: dict[str, object] = {
+            "mission_id": ns.id,
+            "lookback": ns.lookback,
+            "include_output": bool(ns.include_output),
+        }
+        if ns.chat_id:
+            payload["chat_id"] = ns.chat_id
+        if ns.thread_id:
+            payload["thread_id"] = ns.thread_id
+        code, body = post_bridge_ipc(
+            url_host,
+            ipc_port,
+            token_path,
+            "/watcher/dry-run",
+            payload,
+            timeout=130.0,
+        )
+        print(json.dumps(body, indent=2))
+        return 0 if code == 200 and body.get("ok") else 1
     if ns.cmd == "run":
         from .runner import main as runner_main
 

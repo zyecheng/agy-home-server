@@ -64,6 +64,7 @@ class MockTelegramServer:
         self.chat_actions: list[dict] = []
         self.registered_commands: list[dict] = []
         self.created_topics: list[dict] = []
+        self.edited_topics: list[dict] = []
         self.closed_topics: list[dict] = []
         self.reopened_topics: list[dict] = []
         self.deleted_topics: list[dict] = []
@@ -246,6 +247,14 @@ class MockTelegramServer:
                     payload = json.loads(raw_body.decode("utf-8") or "{}")
                     with mock_self._record_cond:
                         mock_self.closed_topics.append(payload)
+                        mock_self._record_cond.notify_all()
+                    self._send_json(200, {"ok": True, "result": True})
+                    return
+
+                if method == "editForumTopic":
+                    payload = json.loads(raw_body.decode("utf-8") or "{}")
+                    with mock_self._record_cond:
+                        mock_self.edited_topics.append(payload)
                         mock_self._record_cond.notify_all()
                     self._send_json(200, {"ok": True, "result": True})
                     return

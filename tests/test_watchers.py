@@ -2347,6 +2347,211 @@ class HealthAndRunnerLifecycleTests(unittest.TestCase):
             feed.close()
             tg.close()
 
+    def test_phase3_unbound_planning_topics_bind_close_and_dry_run_preview(self) -> None:
+        tg = MockTelegramServer()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                cfg = self._make_config(
+                    root,
+                    token=tg.expected_token,
+                    api_base_url=tg.base_url,
+                    allowed_chat_ids=frozenset({111}),
+                    watcher_forum_chat_id=-100888,
+                    ipc_port=0,
+                )
+                ipc_tok = ensure_ipc_token(cfg.ipc_token_path)
+                w_tok = ensure_ipc_token(cfg.watcher_token_path)
+                store = BridgeStore(cfg.db_path)
+                store.get_or_create_binding("telegram", "111", 0, "private", str(cfg.alpha_workspace))
+
+                class _DryRunSynthRunner:
+                    def run_prompt(self, prompt: str, **kwargs) -> AgyResult:
+                        assert kwargs.get("extra_env") == {"AGY_WATCHER_BRIEFING": "1"}
+                        out = {
+                            "status": "updated",
+                            "brief_md": "Dry-run preview: [Good](https://ex.test/1) [Bad](https://evil.example/x)",
+                            "report_changed": True,
+                            "updated_report_md": "# Draft Report\n- [Good](https://ex.test/1)\n- t.me/evil_bot\n",
+                        }
+                        return AgyResult(conversation_id="", status="SUCCESS", response="", structured_output=out)
+
+                router = BridgeRouter(
+                    cfg,
+                    store,
+                    _DryRunSynthRunner(),  # type: ignore[arg-type]
+                    TelegramClient(tg.expected_token, api_base_url=tg.base_url),
+                )
+                srv = start_ipc_server(cfg, router, ipc_tok, watcher_token=w_tok)
+                port = srv.server_address[1]
+                try:
+                    # 1. plan_create creates an UNBOUND Planning Topic (mission_id=None)
+                    c_pc, b_pc = post_bridge_ipc(
+                        "127.0.0.1",
+                        port,
+                        cfg.ipc_token_path,
+                        "/watcher/topic",
+                        {
+                            "action": "plan_create",
+                            "title": "Upgrade Radar",
+                            "initial_request": "Track uv and agent shifts weekly",
+                            "opening_questions": "1. Weekly Sunday?\n2. Include living report?",
+                        },
+                    )
+                    self.assertEqual(c_pc, 200, b_pc)
+                    self.assertEqual(b_pc["mode"], "planning")
+                    self.assertEqual(b_pc["topic_name"], "Plan: Upgrade Radar")
+                    plan_tid = b_pc["thread_id"]
+                    b_plan = store.get_active_binding("telegram", "-100888", plan_tid)
+                    assert b_plan is not None
+                    self.assertIsNone(b_plan.mission_id)
+                    mtag, init_ctx = router._build_mission_envelope_extras(b_plan)
+                    self.assertEqual(mtag, "")
+                    self.assertIn(f"[planning_topic: chat_id=-100888 | thread_id={plan_tid}]", init_ctx)
+                    self.assertIn("[initial_request: Track uv and agent shifts weekly]", init_ctx)
+
+                    # 2. Seed silent producer + ledger + scoping synthesis mission -> run 1-shot dry-run preview
+                    cfg.watcher_missions_dir.mkdir(parents=True, exist_ok=True)
+                    m_prod = validate_mission(
+                        {
+                            "id": "uv-feed",
+                            "title": "uv Feed",
+                            "status": "active",
+                            "kind": "rss",
+                            "config": {"url": "https://ex.test/rss.xml"},
+                            "notify": {"mode": "ledger_only"},
+                        }
+                    )
+                    m_syn = validate_mission(
+                        {
+                            "id": "upgrade-radar",
+                            "title": "Upgrade Radar",
+                            "status": "scoping",
+                            "kind": "synthesis",
+                            "config": {
+                                "sources": ["uv-feed"],
+                                "report": {"enabled": True, "max_chars": 16000},
+                            },
+                            "notify": {"mode": "telegram"},
+                        }
+                    )
+                    atomic_write_json(mission_path(cfg.watcher_missions_dir, "uv-feed"), cfg.watcher_missions_dir, m_prod)
+                    atomic_write_json(mission_path(cfg.watcher_missions_dir, "upgrade-radar"), cfg.watcher_missions_dir, m_syn)
+                    append_ledger_items(
+                        cfg.watcher_ledger_dir,
+                        "uv-feed",
+                        [{"id": "u1", "title": "uv 1.0", "url": "https://ex.test/1", "summary": "major release"}],
+                    )
+
+                    # watcher.token MUST be rejected on /watcher/dry-run (401)
+                    c_unauth, _ = post_bridge_ipc(
+                        "127.0.0.1",
+                        port,
+                        cfg.watcher_token_path,
+                        "/watcher/dry-run",
+                        {"mission_id": "upgrade-radar"},
+                    )
+                    self.assertEqual(c_unauth, 401)
+
+                    # Authenticated dry-run posts sanitized preview to Planning Topic, returns metadata only, mutates ZERO files!
+                    before_dr = len(tg.sent_messages)
+                    c_dr, b_dr = post_bridge_ipc(
+                        "127.0.0.1",
+                        port,
+                        cfg.ipc_token_path,
+                        "/watcher/dry-run",
+                        {"mission_id": "upgrade-radar", "thread_id": plan_tid, "lookback": 5},
+                    )
+                    self.assertEqual(c_dr, 200, b_dr)
+                    self.assertTrue(b_dr["ok"])
+                    self.assertTrue(b_dr["dry_run"])
+                    self.assertTrue(b_dr["posted"])
+                    self.assertEqual(b_dr["items_sampled"], 1)
+                    self.assertNotIn("brief_md", b_dr)  # CaMeL default: no raw prose in CLI stdout
+                    self.assertFalse(report_path(cfg.watcher_reports_dir, "upgrade-radar").exists())
+                    self.assertFalse(state_path(cfg.watcher_state_dir, "upgrade-radar").exists())
+                    preview_msg = tg.sent_messages[before_dr]
+                    self.assertEqual(preview_msg["thread_id"], plan_tid)
+                    self.assertIn("[Dry-Run Preview: Upgrade Radar", preview_msg["text"])
+                    self.assertIn("https://ex.test/1", preview_msg["text"])
+                    self.assertNotIn("evil.example", preview_msg["text"])
+
+                    # 3. Single-output activation: bind Planning Topic in-place + rename via editForumTopic
+                    c_bad_bind, _ = post_bridge_ipc(
+                        "127.0.0.1",
+                        port,
+                        cfg.ipc_token_path,
+                        "/watcher/topic",
+                        {"action": "bind", "mission_id": "uv-feed", "thread_id": plan_tid},
+                    )
+                    self.assertEqual(c_bad_bind, 400)  # Refuses binding ledger_only producer
+
+                    c_bind, b_bind = post_bridge_ipc(
+                        "127.0.0.1",
+                        port,
+                        cfg.ipc_token_path,
+                        "/watcher/topic",
+                        {"action": "bind", "mission_id": "upgrade-radar", "thread_id": plan_tid},
+                    )
+                    self.assertEqual(c_bind, 200, b_bind)
+                    self.assertEqual(b_bind["topic_name"], "Watch: Upgrade Radar")
+                    self.assertTrue(
+                        any(
+                            e["message_thread_id"] == plan_tid and e["name"] == "Watch: Upgrade Radar"
+                            for e in tg.edited_topics
+                        )
+                    )
+                    b_bound = store.get_active_binding("telegram", "-100888", plan_tid)
+                    assert b_bound is not None
+                    self.assertEqual(b_bound.mission_id, "upgrade-radar")
+                    reloaded_syn = load_mission(cfg.watcher_missions_dir, "upgrade-radar")
+                    assert reloaded_syn is not None
+                    self.assertEqual(
+                        reloaded_syn["notify"]["target"], {"chat_id": "-100888", "thread_id": plan_tid}
+                    )
+
+                    # plan_close MUST refuse closing a topic already bound to a live mission
+                    c_close_bound, _ = post_bridge_ipc(
+                        "127.0.0.1",
+                        port,
+                        cfg.ipc_token_path,
+                        "/watcher/topic",
+                        {"action": "plan_close", "thread_id": plan_tid},
+                    )
+                    self.assertEqual(c_close_bound, 400)
+
+                    # 4. Multi-output activation: plan_create -> plan_close closes & archives unbound topic
+                    c_pc2, b_pc2 = post_bridge_ipc(
+                        "127.0.0.1",
+                        port,
+                        cfg.ipc_token_path,
+                        "/watcher/topic",
+                        {"action": "plan_create", "title": "Dual Lens Split"},
+                    )
+                    self.assertEqual(c_pc2, 200, b_pc2)
+                    plan2_tid = b_pc2["thread_id"]
+                    c_pcl, b_pcl = post_bridge_ipc(
+                        "127.0.0.1",
+                        port,
+                        cfg.ipc_token_path,
+                        "/watcher/topic",
+                        {
+                            "action": "plan_close",
+                            "thread_id": plan2_tid,
+                            "summary": "Created 2 child topics; closing planning thread.",
+                        },
+                    )
+                    self.assertEqual(c_pcl, 200, b_pcl)
+                    self.assertTrue(b_pcl["closed"])
+                    self.assertIsNone(store.get_active_binding("telegram", "-100888", plan2_tid))
+                    self.assertTrue(any(c["message_thread_id"] == plan2_tid for c in tg.closed_topics))
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    store.close()
+        finally:
+            tg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

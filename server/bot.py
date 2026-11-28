@@ -196,6 +196,20 @@ def start_ipc_server(
                     code = 400
                 self._send_json(code, res)
                 return
+            if self.path == "/watcher/dry-run":
+                try:
+                    self.connection.settimeout(max(30.0, config.watcher_stage2_timeout_seconds + 35.0))
+                except OSError:
+                    pass
+                res = router.handle_watcher_dry_run(payload)
+                if res.get("ok"):
+                    code = 200
+                elif res.get("error") == "shutting_down":
+                    code = 503
+                else:
+                    code = 400
+                self._send_json(code, res)
+                return
             self._send_json(404, {"error": "not_found"})
 
     server = _BoundedIPCServer((config.ipc_host, config.ipc_port), Handler)

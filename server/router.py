@@ -38,6 +38,7 @@ from .attachments import (
     prune_inbox,
     stage_telegram_media,
 )
+from .channels import CoreDeliveryEvent, TelegramChannelAdapter
 from .config import VALID_MIRROR_MODES, BridgeConfig
 from .db import Binding, BridgeStore
 from .failure_analyzer import (
@@ -55,6 +56,7 @@ from .transcript import (
 )
 from .watchers.collectors import _safe_http_url, prune_ephemeral_brain_dir
 from .watchers.graph import find_active_dependents, format_dag_ascii
+from .watchers.ledger import read_ledger_entries
 from .watchers.runner import reset_synthesis_cursors
 from .watchers.schema import (
     MAX_ACTIVE_MISSIONS,
@@ -243,6 +245,10 @@ class BridgeRouter:
         self.store = store
         self.runner = runner
         self.telegram = telegram
+        self.channel_adapter = TelegramChannelAdapter(
+            telegram,
+            forum_chat_id=config.watcher_forum_chat_id,
+        )
         self.approvals = ApprovalManager(
             telegram,
             timeout_seconds=config.approval_timeout_seconds,
@@ -729,8 +735,29 @@ class BridgeRouter:
         return staged, errors
 
     def _build_mission_envelope_extras(self, binding: Binding) -> tuple[str, str]:
-        """Build compact [mission: ...] tag and Turn-1 initial_request context for Mission Topics."""
+        """Build compact [mission: ...] or [planning_topic: ...] tag + Turn-1 context."""
         if not binding.mission_id:
+            if binding.chat_type == "supergroup" and binding.topic_name.startswith("Plan:"):
+                parts = [
+                    f"[planning_topic: chat_id={binding.chat_id} | thread_id={binding.thread_id}]"
+                ]
+                if not binding.agy_conversation_id:
+                    raw_ctx = self.store.get_kv(
+                        f"plan_ctx:{binding.chat_id}:{binding.thread_id}", ""
+                    )
+                    if raw_ctx:
+                        try:
+                            ctx_obj = json.loads(raw_ctx)
+                        except json.JSONDecodeError:
+                            ctx_obj = {}
+                        if isinstance(ctx_obj, dict):
+                            req = str(ctx_obj.get("initial_request") or "").strip()
+                            qs = str(ctx_obj.get("opening_questions") or "").strip()
+                            if req:
+                                parts.append(f"[initial_request: {req}]")
+                            if qs:
+                                parts.append(f"[opening_questions:\n{qs}\n]")
+                return "", "\n".join(parts)
             return "", ""
         try:
             mission = load_mission(self.config.watcher_missions_dir, binding.mission_id)
@@ -1008,6 +1035,202 @@ class BridgeRouter:
     # Mission Lifecycle Helpers (shared by /watch commands & /watcher/topic)
     # ------------------------------------------------------------------
 
+    def _create_planning_topic(
+        self,
+        *,
+        title: str,
+        initial_request: str = "",
+        opening_questions: str = "",
+    ) -> dict[str, Any]:
+        """Create an unbound Planning Topic (mission_id=NULL) for goal-first DAG scoping."""
+        clean_title = (title or "").strip()[:MAX_TOPIC_TITLE_CHARS]
+        if not clean_title:
+            return {"ok": False, "error": "empty_title"}
+
+        with self._topic_create_lock:
+            now_mono = time.monotonic()
+            while (
+                self._topic_create_times
+                and (now_mono - self._topic_create_times[0]) > TOPIC_CREATE_WINDOW_SECONDS
+            ):
+                self._topic_create_times.popleft()
+            if len(self._topic_create_times) >= TOPIC_CREATE_RATE_LIMIT:
+                return {"ok": False, "error": "rate_limited"}
+
+            if not self.channel_adapter.supports_topics:
+                return {
+                    "ok": True,
+                    "mode": "inline_dm",
+                    "title": clean_title,
+                    "chat_id": "",
+                    "thread_id": 0,
+                    "deep_link": "",
+                }
+
+            plan_topic_name = f"Plan: {clean_title}"[:MAX_TOPIC_TITLE_CHARS]
+            handle, err = self.channel_adapter.create_topic(plan_topic_name)
+            if err or handle is None:
+                return {"ok": False, "error": err or "create_forum_topic_failed"}
+            self._topic_create_times.append(now_mono)
+
+        self.store.get_or_create_binding(
+            channel=handle.channel,
+            chat_id=handle.chat_id,
+            thread_id=handle.thread_id,
+            chat_type="supergroup",
+            workspace_dir=str(self.config.alpha_workspace),
+            topic_name=handle.topic_name,
+            default_mirror_mode=self.config.default_mirror_mode,
+            mission_id=None,
+        )
+        self.store.set_kv(
+            f"plan_ctx:{handle.chat_id}:{handle.thread_id}",
+            json.dumps(
+                {
+                    "title": clean_title,
+                    "initial_request": (initial_request or clean_title).strip()[:1000],
+                    "opening_questions": opening_questions.strip()[:1000],
+                },
+                ensure_ascii=False,
+            ),
+        )
+
+        intro_lines = [f"Planning session: {clean_title}"]
+        if initial_request:
+            intro_lines.append(f"Goal: {initial_request.strip()}")
+        if opening_questions:
+            intro_lines.append("")
+            intro_lines.append(opening_questions.strip())
+        else:
+            intro_lines.append(
+                "Reply here with your goals, preferences, or exclusions — I'll inspect existing watchers and propose a research plan."
+            )
+        self.channel_adapter.send_notice(
+            handle.chat_id,
+            "\n".join(intro_lines),
+            thread_id=handle.thread_id,
+        )
+
+        return {
+            "ok": True,
+            "mode": "planning",
+            "title": clean_title,
+            "chat_id": handle.chat_id,
+            "thread_id": handle.thread_id,
+            "topic_name": handle.topic_name,
+            "deep_link": handle.deep_link,
+        }
+
+    def _bind_planning_topic(
+        self,
+        *,
+        mission_id: str,
+        thread_id: int,
+        chat_id: str = "",
+        title: str = "",
+    ) -> dict[str, Any]:
+        """Bind an unbound Planning Topic in-place to a single user-facing mission and rename it."""
+        try:
+            mid = validate_mission_id(mission_id)
+        except MissionValidationError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        if not self.channel_adapter.supports_topics:
+            return {"ok": False, "error": "forum_not_configured"}
+
+        resolved_chat = (chat_id or "").strip() or str(self.config.watcher_forum_chat_id)
+        if not self.channel_adapter.is_forum_target(resolved_chat, thread_id):
+            return {"ok": False, "error": "invalid_planning_topic_target"}
+
+        with self._get_mission_lock(mid):
+            try:
+                mission = load_mission(self.config.watcher_missions_dir, mid)
+            except MissionValidationError as exc:
+                return {"ok": False, "error": str(exc)}
+            if mission is None:
+                return {"ok": False, "error": f"mission_not_found:{mid}"}
+            if str((mission.get("notify") or {}).get("mode") or "telegram") == "ledger_only":
+                return {"ok": False, "error": "cannot_bind_ledger_only_mission"}
+
+            new_title = (title or str(mission.get("title") or mid)).strip()[:MAX_TOPIC_TITLE_CHARS]
+            new_topic_name = f"Watch: {new_title}"[:MAX_TOPIC_TITLE_CHARS]
+            mission.setdefault("notify", {})["target"] = {
+                "chat_id": resolved_chat,
+                "thread_id": int(thread_id),
+            }
+            atomic_write_json(
+                mission_path(self.config.watcher_missions_dir, mid),
+                self.config.watcher_missions_dir,
+                mission,
+            )
+
+        updated = self.store.bind_mission_to_endpoint(
+            "telegram",
+            resolved_chat,
+            int(thread_id),
+            mission_id=mid,
+            topic_name=new_topic_name,
+        )
+        if updated is None:
+            self.store.get_or_create_binding(
+                channel="telegram",
+                chat_id=resolved_chat,
+                thread_id=int(thread_id),
+                chat_type="supergroup",
+                workspace_dir=str(self.config.alpha_workspace),
+                topic_name=new_topic_name,
+                default_mirror_mode=self.config.default_mirror_mode,
+                mission_id=mid,
+            )
+        self.store.set_kv(f"plan_ctx:{resolved_chat}:{int(thread_id)}", "")
+        self.channel_adapter.rename_topic(resolved_chat, int(thread_id), new_topic_name)
+
+        return {
+            "ok": True,
+            "mission_id": mid,
+            "chat_id": resolved_chat,
+            "thread_id": int(thread_id),
+            "topic_name": new_topic_name,
+            "deep_link": build_topic_deep_link(int(resolved_chat), int(thread_id)),
+        }
+
+    def _close_planning_topic(
+        self,
+        *,
+        thread_id: int,
+        chat_id: str = "",
+        summary: str = "",
+    ) -> dict[str, Any]:
+        """Close an unbound Planning Topic (e.g. after spawning multiple child Mission Topics)."""
+        if not self.channel_adapter.supports_topics:
+            return {"ok": False, "error": "forum_not_configured"}
+        resolved_chat = (chat_id or "").strip() or str(self.config.watcher_forum_chat_id)
+        if not self.channel_adapter.is_forum_target(resolved_chat, thread_id):
+            return {"ok": False, "error": "invalid_planning_topic_target"}
+
+        binding = self.store.get_active_binding("telegram", resolved_chat, int(thread_id))
+        if binding is not None and binding.mission_id:
+            return {
+                "ok": False,
+                "error": f"topic_bound_to_mission:{binding.mission_id}",
+            }
+
+        if summary.strip():
+            self.channel_adapter.send_notice(
+                resolved_chat,
+                summary.strip(),
+                thread_id=int(thread_id),
+            )
+        self.channel_adapter.close_topic(resolved_chat, int(thread_id))
+        self.store.archive_binding_by_endpoint("telegram", resolved_chat, int(thread_id))
+        self.store.set_kv(f"plan_ctx:{resolved_chat}:{int(thread_id)}", "")
+        return {
+            "ok": True,
+            "closed": True,
+            "chat_id": resolved_chat,
+            "thread_id": int(thread_id),
+        }
+
     def _create_mission_topic(
         self,
         *,
@@ -1049,19 +1272,14 @@ class BridgeRouter:
             deep_link = ""
             thread_id = 0
             forum_chat_id = self.config.watcher_forum_chat_id
-            if forum_chat_id is not None:
+            if self.channel_adapter.supports_topics:
                 topic_name = f"Watch: {clean_title}"[:MAX_TOPIC_TITLE_CHARS]
-                try:
-                    res = self.telegram.create_forum_topic(forum_chat_id, topic_name)
-                except Exception as exc:
-                    log.warning("create_forum_topic failed for %s: %s", mid, exc)
-                    return {"ok": False, "error": f"create_forum_topic_failed:{type(exc).__name__}"}
-                result = res.get("result") if isinstance(res, dict) else None
-                if not isinstance(result, dict) or not result.get("message_thread_id"):
-                    return {"ok": False, "error": "create_forum_topic_failed"}
-                thread_id = int(result["message_thread_id"])
-                target_obj = {"chat_id": str(forum_chat_id), "thread_id": thread_id}
-                deep_link = build_topic_deep_link(forum_chat_id, thread_id)
+                handle, err = self.channel_adapter.create_topic(topic_name)
+                if err or handle is None:
+                    return {"ok": False, "error": err or "create_forum_topic_failed"}
+                thread_id = handle.thread_id
+                target_obj = {"chat_id": handle.chat_id, "thread_id": thread_id}
+                deep_link = handle.deep_link
 
             mission = validate_mission(
                 {
@@ -1095,10 +1313,7 @@ class BridgeRouter:
             except Exception as exc:
                 log.warning("Failed persisting draft mission %s: %s", mid, exc)
                 if forum_chat_id is not None and thread_id > 1:
-                    try:
-                        self.telegram.close_forum_topic(forum_chat_id, thread_id)
-                    except Exception:
-                        pass
+                    self.channel_adapter.close_topic(forum_chat_id, thread_id)
                 return {"ok": False, "error": f"mission_write_failed:{type(exc).__name__}"}
 
             self._topic_create_times.append(now_mono)
@@ -1185,20 +1400,17 @@ class BridgeRouter:
             )
             target = (mission.get("notify") or {}).get("target")
 
-        if isinstance(target, dict) and self.config.watcher_forum_chat_id is not None:
+        if isinstance(target, dict) and self.channel_adapter.supports_topics:
+            t_chat = str(target.get("chat_id") or "").strip()
             try:
-                t_chat = int(str(target.get("chat_id") or "").strip())
                 t_thread = int(target.get("thread_id") or 0)
             except (TypeError, ValueError):
-                t_chat, t_thread = 0, 0
-            if t_chat == self.config.watcher_forum_chat_id and t_thread > 1:
-                try:
-                    if close_topic:
-                        self.telegram.close_forum_topic(t_chat, t_thread)
-                    elif reopen_topic:
-                        self.telegram.reopen_forum_topic(t_chat, t_thread)
-                except Exception as exc:
-                    log.warning("Forum topic transition failed for %s: %s", mid, exc)
+                t_thread = 0
+            if self.channel_adapter.is_forum_target(t_chat, t_thread):
+                if close_topic:
+                    self.channel_adapter.close_topic(t_chat, t_thread)
+                elif reopen_topic:
+                    self.channel_adapter.reopen_topic(t_chat, t_thread)
 
         return True, f"Mission '{mid}' is now {new_status}."
 
@@ -1323,18 +1535,15 @@ class BridgeRouter:
 
         self.store.archive_bindings_for_mission(mid)
 
-        if isinstance(target, dict) and self.config.watcher_forum_chat_id is not None:
+        if isinstance(target, dict) and self.channel_adapter.supports_topics:
+            t_chat = str(target.get("chat_id") or "").strip()
             try:
-                t_chat = int(str(target.get("chat_id") or "").strip())
                 t_thread = int(target.get("thread_id") or 0)
             except (TypeError, ValueError):
-                t_chat, t_thread = 0, 0
-            if t_chat == self.config.watcher_forum_chat_id and t_thread > 1:
-                deleted_topic = (str(t_chat), t_thread)
-                try:
-                    self.telegram.delete_forum_topic(t_chat, t_thread)
-                except Exception as exc:
-                    log.warning("delete_forum_topic failed for %s: %s", mid, exc)
+                t_thread = 0
+            if self.channel_adapter.is_forum_target(t_chat, t_thread):
+                deleted_topic = (t_chat, t_thread)
+                self.channel_adapter.delete_topic(t_chat, t_thread)
 
         return (
             True,
@@ -1464,18 +1673,18 @@ class BridgeRouter:
         if not title:
             self.telegram.send_message(msg.chat_id, usage, thread_id=msg.thread_id)
             return
-        res = self._create_mission_topic(title=title, initial_request=title)
+        res = self._create_planning_topic(title=title, initial_request=title)
         if not res.get("ok"):
-            reply = f"Could not create mission: {res.get('error', 'unknown_error')}"
+            reply = f"Could not create planning topic: {res.get('error', 'unknown_error')}"
         elif res.get("deep_link"):
             reply = (
-                f"Created Mission Topic `{res['mission_id']}`: {res['title']}\n"
+                f"Created Planning Topic `{res['topic_name']}`\n"
                 f"Continue scoping here: {res['deep_link']}"
             )
         else:
             reply = (
-                f"Created DM draft mission `{res['mission_id']}`: {res['title']}\n"
-                "(Set WATCHER_FORUM_CHAT_ID in .env to auto-create dedicated Forum Topics.)"
+                f"Ready to plan '{res['title']}' inline in DM.\n"
+                "(Set WATCHER_FORUM_CHAT_ID in .env to auto-create dedicated Planning Topics.)"
             )
         self.telegram.send_message(
             msg.chat_id, reply, thread_id=msg.thread_id, disable_web_page_preview=True
@@ -2084,6 +2293,33 @@ class BridgeRouter:
     def handle_watcher_topic_request(self, payload: dict) -> dict:
         """Symmetric authenticated IPC for POST /watcher/topic (requires ipc.token)."""
         action = str(payload.get("action") or "").strip().lower()
+        if action == "plan_create":
+            return self._create_planning_topic(
+                title=str(payload.get("title") or ""),
+                initial_request=str(payload.get("initial_request") or ""),
+                opening_questions=str(payload.get("opening_questions") or ""),
+            )
+        if action == "bind":
+            try:
+                tid = int(payload.get("thread_id") or 0)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "invalid_thread_id"}
+            return self._bind_planning_topic(
+                mission_id=str(payload.get("mission_id") or ""),
+                thread_id=tid,
+                chat_id=str(payload.get("chat_id") or ""),
+                title=str(payload.get("title") or ""),
+            )
+        if action == "plan_close":
+            try:
+                tid = int(payload.get("thread_id") or 0)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "invalid_thread_id"}
+            return self._close_planning_topic(
+                thread_id=tid,
+                chat_id=str(payload.get("chat_id") or ""),
+                summary=str(payload.get("summary") or ""),
+            )
         if action == "create":
             return self._create_mission_topic(
                 title=str(payload.get("title") or ""),
@@ -2156,43 +2392,28 @@ class BridgeRouter:
         markdown: bool = True,
         disable_notification: bool = False,
     ) -> tuple[bool, str]:
-        try:
-            if markdown:
-                self.telegram.send_text_or_markdown_file(
-                    chat_id,
-                    text,
-                    thread_id=thread_id,
-                    disable_notification=disable_notification,
-                    disable_web_page_preview=True,
-                    filename_prefix=f"watch-{mission['id']}",
+        ok, err = self.channel_adapter.deliver_event(
+            CoreDeliveryEvent(
+                mission_id=str(mission["id"]),
+                mission_title=str(mission.get("title") or mission["id"]),
+                chat_id=chat_id,
+                thread_id=thread_id,
+                text=text,
+                markdown=markdown,
+                disable_notification=disable_notification,
+            )
+        )
+        if not ok and err == "topic_deleted" and thread_id > 1:
+            self._set_mission_status(mission["id"], "paused")
+            primary = self.store.get_primary_dm_binding("telegram")
+            if primary is not None:
+                self.channel_adapter.send_notice(
+                    primary.chat_id,
+                    f"[Watch Paused] Topic for mission '{mission['id']}' ({mission['title']}) "
+                    "is no longer accessible. Mission was paused.",
+                    thread_id=primary.thread_id,
                 )
-            else:
-                self.telegram.send_message(
-                    chat_id,
-                    text,
-                    thread_id=thread_id,
-                    disable_notification=disable_notification,
-                    disable_web_page_preview=True,
-                )
-            return True, ""
-        except Exception as exc:
-            if _is_topic_deleted_http_error(exc) and thread_id > 1:
-                self._set_mission_status(mission["id"], "paused")
-                primary = self.store.get_primary_dm_binding("telegram")
-                if primary is not None:
-                    try:
-                        self.telegram.send_message(
-                            primary.chat_id,
-                            f"[Watch Paused] Topic for mission '{mission['id']}' ({mission['title']}) "
-                            "is no longer accessible. Mission was paused.",
-                            thread_id=primary.thread_id,
-                            disable_web_page_preview=True,
-                        )
-                    except Exception:
-                        pass
-                return False, "topic_deleted"
-            log.warning("Watcher Telegram delivery failed for %s: %s", mission["id"], exc)
-            return False, f"telegram_error:{type(exc).__name__}"
+        return ok, err
 
     def handle_watcher_event(self, payload: dict) -> dict:
         """Synchronous, mission-scoped POST /watcher handler (ephemeral Stage-2 judge)."""
@@ -2475,6 +2696,113 @@ class BridgeRouter:
             )
         return {"status": "delivered"}
 
+    def handle_watcher_dry_run(self, payload: dict) -> dict:
+        """1-shot CaMeL-safe 0-tool dry-run preview for a synthesis mission (no cursor/report writes)."""
+        if self._shutting_down.is_set():
+            return {"ok": False, "error": "shutting_down"}
+
+        raw_mid = str(payload.get("mission_id") or "").strip()
+        if not raw_mid:
+            return {"ok": False, "error": "missing_mission_id"}
+        try:
+            mid = validate_mission_id(raw_mid)
+            mission = load_mission(self.config.watcher_missions_dir, mid, require_runnable=True)
+        except MissionValidationError as exc:
+            return {"ok": False, "error": f"invalid_mission:{exc}"}
+        if mission is None:
+            return {"ok": False, "error": "mission_not_found"}
+        if mission.get("kind") != "synthesis":
+            return {"ok": False, "error": "dry_run_requires_synthesis_mission"}
+
+        try:
+            lookback = max(1, min(25, int(payload.get("lookback") or 10)))
+        except (TypeError, ValueError):
+            lookback = 10
+
+        sources = [str(s).strip() for s in ((mission.get("config") or {}).get("sources") or []) if str(s).strip()]
+        source_deltas: dict[str, list[dict[str, Any]]] = {}
+        total_sampled = 0
+        for src in sources:
+            try:
+                entries = read_ledger_entries(self.config.watcher_ledger_dir, src, after_seq=0, tail=lookback)
+            except MissionValidationError:
+                entries = []
+            if entries:
+                source_deltas[src] = entries
+                total_sampled += len(entries)
+
+        if not source_deltas:
+            return {
+                "ok": False,
+                "error": "no_upstream_ledger_entries",
+                "mission_id": mid,
+                "sources": sources,
+            }
+
+        eval_res = self._handle_synthesis_delta_event(
+            mission=mission,
+            payload={"mission_id": mid, "event_type": "synthesis_delta", "source_deltas": source_deltas},
+            chat_id=None,
+            thread_id=0,
+            binding=None,
+            dry_run=True,
+        )
+        if eval_res.get("status") not in ("delivered", "suppressed"):
+            return {
+                "ok": False,
+                "error": str(eval_res.get("detail") or eval_res.get("error") or "dry_run_failed"),
+                "mission_id": mid,
+            }
+
+        brief_md = str(eval_res.get("brief_md") or "")
+        report_md = str(eval_res.get("report_preview_md") or "")
+        posted = False
+        raw_chat = str(payload.get("chat_id") or "").strip()
+        try:
+            raw_thread = int(payload.get("thread_id") or 0)
+        except (TypeError, ValueError):
+            raw_thread = 0
+
+        if raw_thread > 1:
+            target_chat = raw_chat or (
+                str(self.config.watcher_forum_chat_id)
+                if self.config.watcher_forum_chat_id is not None
+                else ""
+            )
+            if target_chat and self.channel_adapter.is_forum_target(target_chat, raw_thread):
+                preview_text = (
+                    f"[Dry-Run Preview: {mission['title']} ({mid}) | sampled={total_sampled}]\n\n"
+                    f"{brief_md or '(NO_ALERT — nothing matched current criteria)'}"
+                )
+                posted, _err = self.channel_adapter.deliver_event(
+                    CoreDeliveryEvent(
+                        mission_id=mid,
+                        mission_title=str(mission["title"]),
+                        chat_id=target_chat,
+                        thread_id=raw_thread,
+                        text=preview_text,
+                        markdown=True,
+                        disable_notification=True,
+                        filename_prefix=f"dryrun-{mid}",
+                    )
+                )
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "dry_run": True,
+            "mission_id": mid,
+            "items_sampled": total_sampled,
+            "status": eval_res.get("status"),
+            "report_changed": bool(eval_res.get("report_changed", False)),
+            "brief_chars": len(brief_md),
+            "report_chars": len(report_md),
+            "posted": posted,
+        }
+        if payload.get("include_output"):
+            out["brief_md"] = brief_md
+            out["report_preview_md"] = report_md[:4000]
+        return out
+
     def _handle_synthesis_delta_event(
         self,
         *,
@@ -2483,6 +2811,7 @@ class BridgeRouter:
         chat_id: str | None,
         thread_id: int,
         binding: Binding | None,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
         """0-tool structured-JSON synthesis evaluator with bounded living report persistence."""
         mid = str(mission["id"])
@@ -2655,26 +2984,45 @@ class BridgeRouter:
         raw_report = str(parsed.get("updated_report_md") or "").strip()
 
         if syn_status == "no_alert" and not (report_enabled and report_changed and raw_report):
-            if binding is not None:
+            if not dry_run and binding is not None:
                 self.store.log_message(
                     binding.id,
                     direction="out",
                     origin="watcher_suppressed",
                     content_preview=f"NO_ALERT synthesis ({mid}, {total_items} items)",
                 )
-            return {"status": "suppressed", "report_updated": False}
+            return {
+                "status": "suppressed",
+                "report_updated": False,
+                "report_changed": False,
+                "brief_md": "",
+                "report_preview_md": "",
+            }
 
         vetted_brief = sanitize_stage2_links(raw_brief, allowed_urls) if raw_brief else ""
+        vetted_report = (
+            sanitize_stage2_links(raw_report, allowed_urls)[:report_max_chars].strip()
+            if (report_enabled and report_changed and raw_report)
+            else ""
+        )
+
+        if dry_run:
+            return {
+                "status": "delivered",
+                "report_updated": False,
+                "report_changed": bool(vetted_report),
+                "brief_md": vetted_brief,
+                "report_preview_md": vetted_report,
+            }
+
         report_updated = False
-        if report_enabled and report_changed and raw_report:
-            vetted_report = sanitize_stage2_links(raw_report, allowed_urls)[:report_max_chars].strip()
-            if vetted_report:
-                rdir = self.config.watcher_reports_dir
-                rfile = report_path(rdir, mid)
-                if prior_report:
-                    atomic_write_text(report_prev_path(rdir, mid), rdir, prior_report + "\n")
-                atomic_write_text(rfile, rdir, vetted_report + "\n")
-                report_updated = True
+        if vetted_report:
+            rdir = self.config.watcher_reports_dir
+            rfile = report_path(rdir, mid)
+            if prior_report:
+                atomic_write_text(report_prev_path(rdir, mid), rdir, prior_report + "\n")
+            atomic_write_text(rfile, rdir, vetted_report + "\n")
+            report_updated = True
 
         notify_mode = str((mission.get("notify") or {}).get("mode") or "telegram")
         if notify_mode != "ledger_only":

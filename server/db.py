@@ -320,6 +320,49 @@ class BridgeStore:
             )
             return int(cur.rowcount or 0)
 
+    def bind_mission_to_endpoint(
+        self,
+        channel: str,
+        chat_id: str | int,
+        thread_id: int,
+        *,
+        mission_id: str,
+        topic_name: str = "",
+    ) -> Binding | None:
+        """Promote an existing active unbound (planning) endpoint to a bound mission topic."""
+        now = time.time()
+        with self._lock, self._conn:
+            existing = self.get_active_binding(channel, chat_id, thread_id)
+            if existing is None:
+                return None
+            # Clear any stale active binding referencing the same mission_id elsewhere
+            self._conn.execute(
+                "UPDATE bindings SET mission_id = NULL, updated_at = ? "
+                "WHERE mission_id = ? AND active = 1 AND id != ?",
+                (now, mission_id, existing.id),
+            )
+            new_name = topic_name.strip() or existing.topic_name
+            self._conn.execute(
+                "UPDATE bindings SET mission_id = ?, topic_name = ?, updated_at = ? WHERE id = ?",
+                (mission_id, new_name, now, existing.id),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM bindings WHERE id = ?", (existing.id,)
+            ).fetchone()
+            return self._row_to_binding(row)
+
+    def archive_binding_by_endpoint(
+        self, channel: str, chat_id: str | int, thread_id: int
+    ) -> int:
+        now = time.time()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE bindings SET active = 0, updated_at = ? "
+                "WHERE channel = ? AND chat_id = ? AND thread_id = ? AND active = 1",
+                (now, channel, str(chat_id), int(thread_id)),
+            )
+            return int(cur.rowcount or 0)
+
     def log_message(
         self,
         binding_id: int,
