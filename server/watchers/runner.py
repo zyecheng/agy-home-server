@@ -29,7 +29,9 @@ from .collectors import (
     collect_rss,
     collect_web_scout,
 )
-from .ledger import append_ledger_items
+from .cron import most_recent_cron_slot, next_cron_slot
+from .graph import MAX_DAG_DEPTH, validate_graph
+from .ledger import append_ledger_items, compute_bootstrap_cursor, read_ledger_entries
 from .schema import (
     MAX_KNOWN_ENTITIES,
     MAX_PENDING_ITEMS,
@@ -178,6 +180,48 @@ def _file_lock(lock_file: Path, *, blocking: bool = False) -> Iterator[bool]:
             except OSError:
                 pass
         os.close(fd)
+
+
+def reset_synthesis_cursors(
+    missions_dir: Path,
+    state_dir: Path,
+    ledger_dir: Path,
+    mission_id: str,
+    *,
+    source_id: str | None = None,
+    lookback: int | str = "all",
+) -> dict[str, int]:
+    """Safely reset one or all upstream cursors for a synthesis mission under per-mission flock."""
+    mid = validate_mission_id(mission_id)
+    mission = load_mission(missions_dir, mid, require_runnable=False)
+    if mission is None:
+        raise MissionValidationError(f"Mission '{mid}' not found")
+    if mission.get("kind") != "synthesis":
+        raise MissionValidationError(f"Mission '{mid}' is not a synthesis mission")
+
+    sources = [str(s).strip() for s in ((mission.get("config") or {}).get("sources") or []) if str(s).strip()]
+    if source_id is not None:
+        sid = validate_mission_id(source_id)
+        if sid not in sources:
+            raise MissionValidationError(f"Source '{sid}' is not subscribed by '{mid}'")
+        targets = [sid]
+    else:
+        targets = sources
+
+    lpath = state_lock_path(state_dir, mid)
+    with _file_lock(lpath, blocking=True) as acquired:
+        if not acquired:
+            raise MissionValidationError(f"Could not acquire lock for '{mid}'")
+        state = load_safe_state(state_dir, mission)
+        cursors = dict(state.get("cursors") or {})
+        for src in targets:
+            cursors[src] = compute_bootstrap_cursor(ledger_dir, src, lookback=lookback)
+        state["cursors"] = cursors
+        state["next_run_at"] = 0.0
+        state["consecutive_failures"] = 0
+        state["last_error"] = ""
+        atomic_write_json(state_path(state_dir, mid), state_dir, state)
+        return dict(cursors)
 
 
 class WatcherRunner:
@@ -426,11 +470,209 @@ class WatcherRunner:
     def _compute_next_run(
         self, mission: dict[str, Any], *, now_ts: float, failures: int
     ) -> float:
-        base_sec = max(60, int((mission.get("schedule") or {}).get("interval_minutes") or 60) * 60)
+        sched = mission.get("schedule") or {}
+        trig = str(sched.get("trigger") or "interval")
         if failures <= 0:
+            if trig == "cron" and sched.get("cron"):
+                nxt = next_cron_slot(
+                    str(sched["cron"]),
+                    after_ts=now_ts,
+                    timezone_name=self.config.timezone_name,
+                )
+                if nxt is not None:
+                    return nxt
+            if trig == "on_upstream_delta":
+                cd_sec = max(15, int(sched.get("min_cooldown_minutes") or 30)) * 60
+                return now_ts + cd_sec
+            base_sec = max(60, int(sched.get("interval_minutes") or 60) * 60)
             return now_ts + base_sec
+
+        if trig == "on_upstream_delta":
+            base_sec = max(60, int(sched.get("min_cooldown_minutes") or 30) * 60)
+        else:
+            base_sec = max(60, int(sched.get("interval_minutes") or 60) * 60)
         backoff = min(base_sec * (2 ** min(failures, 6)), MAX_BACKOFF_SECONDS)
         return now_ts + backoff
+
+    def _collect_synthesis_deltas(
+        self, mission: dict[str, Any], state: dict[str, Any]
+    ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int], dict[str, int], int]:
+        """Read unread upstream ledger entries per source with balanced round-robin capping."""
+        cfg = mission.get("config") or {}
+        sources = [str(s).strip() for s in (cfg.get("sources") or []) if str(s).strip()]
+        max_per_src = max(1, min(50, int(cfg.get("max_items_per_source") or 25)))
+        max_total = max(1, min(100, int(cfg.get("max_total_items") or 60)))
+        lookback = cfg.get("bootstrap_lookback", 10)
+
+        existing_cursors = dict(state.get("cursors") or {})
+        initialized_cursors: dict[str, int] = {}
+        per_source_raw: dict[str, list[dict[str, Any]]] = {}
+        base_cursors: dict[str, int] = {}
+
+        for src in sources:
+            if src in existing_cursors:
+                cur_seq = int(existing_cursors[src])
+            else:
+                cur_seq = compute_bootstrap_cursor(
+                    self.config.resolved_ledger_dir, src, lookback=lookback
+                )
+                initialized_cursors[src] = cur_seq
+            base_cursors[src] = cur_seq
+            try:
+                per_source_raw[src] = read_ledger_entries(
+                    self.config.resolved_ledger_dir,
+                    src,
+                    after_seq=cur_seq,
+                    limit=max_per_src,
+                )
+            except MissionValidationError as exc:
+                log.warning("Could not read ledger for upstream source %s: %s", src, exc)
+                per_source_raw[src] = []
+
+        # Balanced round-robin selection across sources so one chatty source never starves others
+        selected: dict[str, list[dict[str, Any]]] = {src: [] for src in sources}
+        total = 0
+        idx = 0
+        while total < max_total:
+            progressed = False
+            for src in sources:
+                bucket = per_source_raw.get(src) or []
+                if idx < len(bucket) and total < max_total:
+                    selected[src].append(bucket[idx])
+                    total += 1
+                    progressed = True
+            if not progressed:
+                break
+            idx += 1
+
+        non_empty = {src: ents for src, ents in selected.items() if ents}
+        proposed_cursors = dict(base_cursors)
+        for src, ents in non_empty.items():
+            proposed_cursors[src] = max(base_cursors[src], int(ents[-1]["seq"]))
+
+        return non_empty, proposed_cursors, initialized_cursors, total
+
+    def _run_synthesis_mission_locked(
+        self,
+        mission: dict[str, Any],
+        state: dict[str, Any],
+        *,
+        sfile: Path,
+        now: float,
+        force: bool,
+    ) -> dict[str, Any]:
+        """Evaluate trigger readiness, gather unread ledger deltas, and POST synthesis_delta."""
+        mid = str(mission["id"])
+        sched = mission.get("schedule") or {}
+        trig = str(sched.get("trigger") or "interval")
+        notify_mode = str((mission.get("notify") or {}).get("mode") or "telegram")
+
+        selected_by_source, proposed_cursors, initialized_cursors, total_selected = (
+            self._collect_synthesis_deltas(mission, state)
+        )
+        if initialized_cursors:
+            state["cursors"] = {**dict(state.get("cursors") or {}), **initialized_cursors}
+
+        next_run_at = float(state.get("next_run_at") or 0.0)
+        last_run_at = float(state.get("last_run_at") or 0.0)
+        created_ts = parse_iso_timestamp(mission.get("created_at")) or 0.0
+
+        if force:
+            is_due = True
+        elif trig == "cron":
+            last_slot = most_recent_cron_slot(
+                str(sched.get("cron") or ""),
+                now_ts=now,
+                timezone_name=self.config.timezone_name,
+            )
+            anchor = last_run_at if last_run_at > 0.0 else created_ts
+            backoff_ok = (int(state.get("consecutive_failures") or 0) == 0) or (now >= next_run_at)
+            is_due = bool(last_slot is not None and last_slot > anchor and backoff_ok)
+        elif trig == "on_upstream_delta":
+            cd_sec = max(15, int(sched.get("min_cooldown_minutes") or 30)) * 60
+            cooldown_ok = (last_run_at == 0.0) or ((now - last_run_at) >= cd_sec)
+            backoff_ok = (int(state.get("consecutive_failures") or 0) == 0) or (now >= next_run_at)
+            is_due = bool(total_selected > 0 and cooldown_ok and backoff_ok)
+        else:
+            is_due = now >= next_run_at
+
+        if not is_due:
+            if initialized_cursors:
+                atomic_write_json(sfile, self.config.state_dir, state)
+            return {"mission_id": mid, "outcome": "not_due"}
+
+        if total_selected == 0:
+            state["last_run_at"] = now
+            state["next_run_at"] = self._compute_next_run(mission, now_ts=now, failures=0)
+            state["consecutive_failures"] = 0
+            state["last_error"] = ""
+            atomic_write_json(sfile, self.config.state_dir, state)
+            return {"mission_id": mid, "outcome": "no_change"}
+
+        if (
+            not force
+            and notify_mode != "ledger_only"
+            and is_in_quiet_hours(
+                mission,
+                now_ts=now,
+                timezone_name=self.config.timezone_name,
+                default_start=self.config.quiet_start,
+                default_end=self.config.quiet_end,
+            )
+        ):
+            if initialized_cursors:
+                atomic_write_json(sfile, self.config.state_dir, state)
+            return {"mission_id": mid, "outcome": "quiet_held", "items": total_selected}
+
+        code, body = self._post_watcher(
+            {
+                "mission_id": mid,
+                "event_type": "synthesis_delta",
+                "source_deltas": selected_by_source,
+            }
+        )
+        delivery_status = str(body.get("status") or "")
+        if code == 200 and delivery_status in ("delivered", "suppressed"):
+            state["cursors"] = {**dict(state.get("cursors") or {}), **proposed_cursors}
+            state["last_run_at"] = now
+            state["next_run_at"] = self._compute_next_run(mission, now_ts=now, failures=0)
+            state["consecutive_failures"] = 0
+            state["last_error"] = ""
+            if delivery_status == "delivered":
+                state["last_notified_at"] = now
+                ledger_entry = body.get("ledger_entry")
+                if isinstance(ledger_entry, dict):
+                    _app, new_next_seq = append_ledger_items(
+                        self.config.resolved_ledger_dir,
+                        mid,
+                        [ledger_entry],
+                        next_seq=int(state.get("ledger_next_seq") or 1),
+                    )
+                    state["ledger_next_seq"] = new_next_seq
+            self._maybe_notify_recovery(mid, state)
+            atomic_write_json(sfile, self.config.state_dir, state)
+            return {
+                "mission_id": mid,
+                "outcome": delivery_status,
+                "items": total_selected,
+                "report_updated": bool(body.get("report_updated")),
+            }
+
+        # Failure: keep cursors unchanged so unread ledger entries retry cleanly after backoff
+        failures = int(state.get("consecutive_failures") or 0) + 1
+        state["consecutive_failures"] = failures
+        state["last_error"] = _sanitize_error_code(
+            body.get("detail") or body.get("error") or f"synthesis_http_{code}"
+        )
+        next_ts = self._compute_next_run(mission, now_ts=now, failures=failures)
+        state["next_run_at"] = next_ts
+        self._maybe_notify_failure(mid, state, backoff_seconds=max(60.0, next_ts - now))
+        atomic_write_json(sfile, self.config.state_dir, state)
+        return {
+            "mission_id": mid,
+            "outcome": "delivery_failed",
+            "detail": state["last_error"],
+        }
 
     def _run_collector(self, mission: dict[str, Any], state: dict[str, Any]) -> CollectResult:
         kind = str(mission["kind"])
@@ -515,6 +757,12 @@ class WatcherRunner:
                 )
                 atomic_write_json(sfile, self.config.state_dir, state)
                 return {"mission_id": mid, "outcome": "expiry_failed"}
+
+            # 1b. Downstream synthesis nodes read directly from upstream ledgers with two-phase cursors
+            if mission["kind"] == "synthesis":
+                return self._run_synthesis_mission_locked(
+                    mission, state, sfile=sfile, now=now, force=force
+                )
 
             # 2. Independent pending delivery flush (decoupled from next_run_at, honors next_flush_at backoff!)
             flush_outcome = "empty"
@@ -705,21 +953,11 @@ class WatcherRunner:
             ]
 
         triggered_ids = self.drain_triggers()
-        work_items: list[tuple[str, bool, bool]] = []
-        processed: set[str] = set()
+        triggered_set = set(triggered_ids)
 
-        for mid in triggered_ids:
-            processed.add(mid)
-            try:
-                trig_mission = load_mission(
-                    self.config.missions_dir, mid, require_runnable=False
-                )
-            except MissionValidationError:
-                trig_mission = None
-            is_scout = bool(trig_mission is not None and trig_mission.get("kind") == "web_scout")
-            work_items.append((mid, True, is_scout))
-
-        missions = [m for m in list_missions(self.config.missions_dir) if m["status"] == "active"]
+        all_missions = list_missions(self.config.missions_dir)
+        active_missions = [m for m in all_missions if m["status"] == "active"]
+        active_by_id = {str(m["id"]): m for m in active_missions}
 
         def _sort_key(m: dict[str, Any]) -> tuple[int, int, float]:
             st = load_safe_state(self.config.state_dir, m)
@@ -727,77 +965,123 @@ class WatcherRunner:
             tier = 1 if m.get("kind") == "web_scout" else 0
             return (prio, tier, float(st.get("next_run_at") or 0.0))
 
-        for m in sorted(missions, key=_sort_key):
-            mid = str(m["id"])
-            if mid in processed:
+        # Split into Wave 0 (producers) and topological Waves 1..MAX_DAG_DEPTH (synthesis)
+        producer_items: list[tuple[str, bool, bool]] = []
+        seen_ids: set[str] = set()
+
+        for mid in triggered_ids:
+            m = active_by_id.get(mid)
+            if m is None:
+                # Still run single mission for non-active/invalid triggers so errors surface cleanly
+                seen_ids.add(mid)
+                producer_items.append((mid, True, False))
                 continue
-            work_items.append((mid, force, m.get("kind") == "web_scout"))
+            if m.get("kind") != "synthesis":
+                seen_ids.add(mid)
+                producer_items.append((mid, True, m.get("kind") == "web_scout"))
 
-        if not work_items:
-            return []
+        for m in sorted(active_missions, key=_sort_key):
+            mid = str(m["id"])
+            if mid in seen_ids or m.get("kind") == "synthesis":
+                continue
+            seen_ids.add(mid)
+            producer_items.append((mid, force, m.get("kind") == "web_scout"))
 
-        if len(work_items) == 1:
-            mid, item_force, _is_scout = work_items[0]
-            return [
-                self.run_single_mission(
-                    mid,
-                    now_ts=now,
-                    force=item_force,
-                    scout_budget_remaining=scout_budget,
-                )
-            ]
-
-        has_fast = any(not is_scout for _mid, _f, is_scout in work_items)
-        has_scout = any(is_scout for _mid, _f, is_scout in work_items)
-        futures: list[tuple[str, Future[dict[str, Any]]]] = []
         results: list[dict[str, Any]] = []
 
-        with contextlib.ExitStack() as stack:
-            fast_pool = (
-                stack.enter_context(
-                    ThreadPoolExecutor(
-                        max_workers=self.max_concurrent_fast,
-                        thread_name_prefix="watcher-fast",
+        def _run_wave(wave_items: list[tuple[str, bool, bool]]) -> list[dict[str, Any]]:
+            if not wave_items:
+                return []
+            if len(wave_items) == 1:
+                w_mid, w_force, _w_scout = wave_items[0]
+                return [
+                    self.run_single_mission(
+                        w_mid,
+                        now_ts=now,
+                        force=w_force,
+                        scout_budget_remaining=scout_budget,
                     )
-                )
-                if has_fast
-                else None
-            )
-            scout_pool = (
-                stack.enter_context(
-                    ThreadPoolExecutor(
-                        max_workers=self.max_concurrent_scouts,
-                        thread_name_prefix="watcher-scout",
+                ]
+            has_fast = any(not is_s for _m, _f, is_s in wave_items)
+            has_scout = any(is_s for _m, _f, is_s in wave_items)
+            futures: list[tuple[str, Future[dict[str, Any]]]] = []
+            wave_out: list[dict[str, Any]] = []
+            with contextlib.ExitStack() as stack:
+                fast_pool = (
+                    stack.enter_context(
+                        ThreadPoolExecutor(
+                            max_workers=self.max_concurrent_fast,
+                            thread_name_prefix="watcher-fast",
+                        )
                     )
+                    if has_fast
+                    else None
                 )
-                if has_scout
-                else None
-            )
-
-            for mid, item_force, is_scout in work_items:
-                pool = scout_pool if is_scout else fast_pool
-                assert pool is not None
-                fut = pool.submit(
-                    self.run_single_mission,
-                    mid,
-                    now_ts=now,
-                    force=item_force,
-                    scout_budget_remaining=scout_budget,
+                scout_pool = (
+                    stack.enter_context(
+                        ThreadPoolExecutor(
+                            max_workers=self.max_concurrent_scouts,
+                            thread_name_prefix="watcher-scout",
+                        )
+                    )
+                    if has_scout
+                    else None
                 )
-                futures.append((mid, fut))
+                for w_mid, w_force, is_s in wave_items:
+                    pool = scout_pool if is_s else fast_pool
+                    assert pool is not None
+                    fut = pool.submit(
+                        self.run_single_mission,
+                        w_mid,
+                        now_ts=now,
+                        force=w_force,
+                        scout_budget_remaining=scout_budget,
+                    )
+                    futures.append((w_mid, fut))
+                for w_mid, fut in futures:
+                    try:
+                        wave_out.append(fut.result())
+                    except Exception as exc:
+                        log.exception("Unhandled watcher worker error for %s", w_mid)
+                        wave_out.append(
+                            {
+                                "mission_id": w_mid,
+                                "outcome": "runner_error",
+                                "detail": _sanitize_error_code(exc),
+                            }
+                        )
+            return wave_out
 
-            for mid, fut in futures:
-                try:
-                    results.append(fut.result())
-                except Exception as exc:
-                    log.exception("Unhandled watcher worker error for %s", mid)
+        # Wave 0: all producer collectors
+        results.extend(_run_wave(producer_items))
+
+        # Waves 1..MAX_DAG_DEPTH: downstream synthesis missions in strict topological order
+        active_synths = [m for m in active_missions if m.get("kind") == "synthesis"]
+        if active_synths:
+            try:
+                graph = validate_graph(all_missions)
+                depths = graph["depths"]
+            except MissionValidationError as exc:
+                log.warning("Skipping synthesis waves due to invalid DAG graph: %s", exc)
+                for sm in active_synths:
                     results.append(
                         {
-                            "mission_id": mid,
-                            "outcome": "runner_error",
+                            "mission_id": str(sm["id"]),
+                            "outcome": "invalid_graph",
                             "detail": _sanitize_error_code(exc),
                         }
                     )
+                return results
+
+            for depth in range(1, MAX_DAG_DEPTH + 1):
+                wave_synths = [
+                    (str(sm["id"]), force or (str(sm["id"]) in triggered_set), False)
+                    for sm in sorted(active_synths, key=_sort_key)
+                    if depths.get(str(sm["id"]), 0) == depth
+                ]
+                if wave_synths:
+                    results.extend(_run_wave(wave_synths))
+
         return results
 
 

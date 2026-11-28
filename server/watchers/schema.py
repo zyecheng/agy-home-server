@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .cron import validate_cron_expression
 from .ssrf import validate_url_syntax
 
 MISSION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -25,20 +26,26 @@ _SAFE_ERR_RE = re.compile(r"[^A-Za-z0-9_.:/\- ]+")
 MAX_HTTP_DIFF_REGEX_CHARS = 256
 
 VALID_STATUSES = ("scoping", "active", "paused", "archived")
-VALID_KINDS = ("rss", "github_releases", "http_diff", "web_scout")
+VALID_KINDS = ("rss", "github_releases", "http_diff", "web_scout", "synthesis")
 VALID_PRIORITIES = ("normal", "urgent")
 VALID_NOTIFY_MODES = ("telegram", "ledger_only")
+VALID_TRIGGERS = ("interval", "cron", "on_upstream_delta")
 VALID_EFFORTS = ("low", "medium", "high")
 VALID_ENTITY_OUTCOMES = ("delivered", "suppressed")
 EFFORT_IDLE_TIMEOUTS: dict[str, int] = {"low": 120, "medium": 180, "high": 240}
 DEFAULT_MAX_SEARCHES = 5
 MAX_SEARCHES_CAP = 15
+MAX_SYNTHESIS_SOURCES = 8
+MAX_REPORT_CHARS = 24_000
+MAX_REPORT_CHARS_CAP = 32_000
+MAX_REPORT_READ_BYTES = 128 * 1024
 
 MIN_INTERVAL_MINUTES: dict[str, int] = {
     "rss": 15,
     "github_releases": 15,
     "http_diff": 15,
     "web_scout": 60,
+    "synthesis": 15,
 }
 
 MAX_STATE_READ_BYTES = 256 * 1024  # 256 KiB
@@ -151,6 +158,16 @@ def ledger_path(ledger_dir: Path, mission_id: str) -> Path:
     return _ensure_contained_path(ledger_dir, f"{mid}.jsonl")
 
 
+def report_path(reports_dir: Path, mission_id: str) -> Path:
+    mid = validate_mission_id(mission_id)
+    return _ensure_contained_path(reports_dir, f"{mid}.md")
+
+
+def report_prev_path(reports_dir: Path, mission_id: str) -> Path:
+    mid = validate_mission_id(mission_id)
+    return _ensure_contained_path(reports_dir, f"{mid}.prev.md")
+
+
 def safe_read_json(
     path: Path,
     base_dir: Path,
@@ -244,6 +261,52 @@ def atomic_write_json(
     _atomic_write_bytes(path, base_dir, encoded, exclusive=exclusive)
 
 
+def safe_read_text(
+    path: Path,
+    base_dir: Path,
+    *,
+    max_bytes: int = MAX_REPORT_READ_BYTES,
+) -> str | None:
+    """Read a UTF-8 text file safely with O_NOFOLLOW, O_NONBLOCK, S_ISREG, containment, and byte cap."""
+    target = _verify_direct_child(path, base_dir)
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK
+    try:
+        fd = os.open(str(target), flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise MissionValidationError(f"Cannot safely open {target.name}: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise MissionValidationError(f"Refusing non-regular file: {target.name}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise MissionValidationError(
+                    f"File {target.name} exceeds {max_bytes:,}-byte limit"
+                )
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def atomic_write_text(
+    path: Path,
+    base_dir: Path,
+    content: str,
+) -> Path:
+    """Atomically persist a UTF-8 text file with mode 0600, O_NOFOLLOW, containment, and fsync."""
+    return _atomic_write_bytes(path, base_dir, content.encode("utf-8"), exclusive=False)
+
+
 def write_trigger_file(triggers_dir: Path, mission_id: str) -> Path:
     """Write a trigger file via exclusive temp + os.replace so pre-existing FIFOs are never opened."""
     target = trigger_path(triggers_dir, mission_id)
@@ -299,17 +362,43 @@ def validate_mission(
 
     sched = data.get("schedule") if isinstance(data.get("schedule"), dict) else {}
     min_iv = MIN_INTERVAL_MINUTES[kind]
+    trigger = str(sched.get("trigger") or "interval").strip().lower()
+    if trigger not in VALID_TRIGGERS:
+        raise MissionValidationError(
+            f"Invalid schedule.trigger {trigger!r}; expected {VALID_TRIGGERS}"
+        )
+    if trigger != "interval" and kind != "synthesis":
+        raise MissionValidationError(
+            f"schedule.trigger={trigger!r} is only supported for kind='synthesis'"
+        )
     raw_iv = sched.get("interval_minutes")
     try:
         interval_minutes = int(raw_iv) if raw_iv is not None else max(min_iv, 60)
     except (TypeError, ValueError) as exc:
         raise MissionValidationError("schedule.interval_minutes must be an integer") from exc
 
+    cron_expr = str(sched.get("cron") or "").strip()
+    if trigger == "cron":
+        if not cron_expr:
+            raise MissionValidationError("schedule.trigger='cron' requires schedule.cron")
+        try:
+            cron_expr = validate_cron_expression(cron_expr).raw
+        except ValueError as exc:
+            raise MissionValidationError(f"Invalid schedule.cron: {exc}") from exc
+
+    raw_cd = sched.get("min_cooldown_minutes")
+    try:
+        min_cooldown_minutes = int(raw_cd) if raw_cd is not None else 30
+    except (TypeError, ValueError) as exc:
+        raise MissionValidationError("schedule.min_cooldown_minutes must be an integer") from exc
+    if trigger == "on_upstream_delta" and min_cooldown_minutes < 15:
+        raise MissionValidationError("schedule.min_cooldown_minutes must be >= 15")
+
     cfg = data.get("config") if isinstance(data.get("config"), dict) else {}
     must_validate_runnable = require_runnable or status == "active"
 
     if must_validate_runnable:
-        if interval_minutes < min_iv:
+        if trigger == "interval" and interval_minutes < min_iv:
             raise MissionValidationError(
                 f"{kind} interval_minutes ({interval_minutes}) must be >= {min_iv}"
             )
@@ -363,6 +452,112 @@ def validate_mission(
                         f"web_scout config.max_searches ({ms}) must be between 1 and {MAX_SEARCHES_CAP}"
                     )
                 cfg["max_searches"] = ms
+        elif kind == "synthesis":
+            raw_sources = cfg.get("sources")
+            if (
+                not isinstance(raw_sources, list)
+                or not (1 <= len(raw_sources) <= MAX_SYNTHESIS_SOURCES)
+            ):
+                raise MissionValidationError(
+                    f"synthesis mission requires config.sources with 1 to {MAX_SYNTHESIS_SOURCES} mission IDs"
+                )
+            norm_sources: list[str] = []
+            seen_src: set[str] = set()
+            for raw_s in raw_sources:
+                if not isinstance(raw_s, str):
+                    raise MissionValidationError("synthesis config.sources entries must be strings")
+                sid = validate_mission_id(raw_s)
+                if sid == mid:
+                    raise MissionValidationError(
+                        f"synthesis mission '{mid}' cannot subscribe to itself"
+                    )
+                if sid not in seen_src:
+                    seen_src.add(sid)
+                    norm_sources.append(sid)
+            cfg = dict(cfg)
+            cfg["sources"] = norm_sources
+
+            raw_eff = str(cfg.get("effort") or "medium").strip().lower()
+            if raw_eff not in VALID_EFFORTS:
+                raise MissionValidationError(
+                    f"synthesis config.effort {raw_eff!r} must be one of {VALID_EFFORTS}"
+                )
+            cfg["effort"] = raw_eff
+
+            for int_key, lo, hi, default_val in (
+                ("max_items_per_source", 1, 50, 25),
+                ("max_total_items", 1, 100, 60),
+            ):
+                rv = cfg.get(int_key)
+                if rv is None:
+                    cfg[int_key] = default_val
+                elif isinstance(rv, bool):
+                    raise MissionValidationError(f"synthesis config.{int_key} must be an integer")
+                else:
+                    try:
+                        iv = int(rv)
+                    except (TypeError, ValueError) as exc:
+                        raise MissionValidationError(
+                            f"synthesis config.{int_key} must be an integer"
+                        ) from exc
+                    if not (lo <= iv <= hi):
+                        raise MissionValidationError(
+                            f"synthesis config.{int_key} ({iv}) must be between {lo} and {hi}"
+                        )
+                    cfg[int_key] = iv
+
+            raw_lb = cfg.get("bootstrap_lookback", 10)
+            if isinstance(raw_lb, str) and raw_lb.strip().lower() == "all":
+                cfg["bootstrap_lookback"] = "all"
+            elif isinstance(raw_lb, bool):
+                raise MissionValidationError(
+                    "synthesis config.bootstrap_lookback must be 'all' or an integer 0..500"
+                )
+            else:
+                try:
+                    lb_int = int(raw_lb)
+                except (TypeError, ValueError) as exc:
+                    raise MissionValidationError(
+                        "synthesis config.bootstrap_lookback must be 'all' or an integer 0..500"
+                    ) from exc
+                if not (0 <= lb_int <= 500):
+                    raise MissionValidationError(
+                        "synthesis config.bootstrap_lookback must be between 0 and 500 (or 'all')"
+                    )
+                cfg["bootstrap_lookback"] = lb_int
+
+            cfg["analysis_goal"] = str(cfg.get("analysis_goal") or "").strip()[:1000]
+            cfg["emit_to_ledger"] = bool(cfg.get("emit_to_ledger", True))
+
+            rep = cfg.get("report")
+            if rep is None:
+                cfg["report"] = {"enabled": False, "max_chars": MAX_REPORT_CHARS, "sections": []}
+            else:
+                if not isinstance(rep, dict):
+                    raise MissionValidationError("synthesis config.report must be an object")
+                rep_enabled = bool(rep.get("enabled", False))
+                raw_mc = rep.get("max_chars", MAX_REPORT_CHARS)
+                if isinstance(raw_mc, bool):
+                    raise MissionValidationError("synthesis config.report.max_chars must be an integer")
+                try:
+                    mc = int(raw_mc)
+                except (TypeError, ValueError) as exc:
+                    raise MissionValidationError(
+                        "synthesis config.report.max_chars must be an integer"
+                    ) from exc
+                if not (1000 <= mc <= MAX_REPORT_CHARS_CAP):
+                    raise MissionValidationError(
+                        f"synthesis config.report.max_chars ({mc}) must be between 1000 and {MAX_REPORT_CHARS_CAP}"
+                    )
+                raw_secs = rep.get("sections") or []
+                if not isinstance(raw_secs, list):
+                    raise MissionValidationError("synthesis config.report.sections must be a list")
+                secs = [str(s).strip()[:80] for s in raw_secs if str(s).strip()][:12]
+                cfg["report"] = {
+                    "enabled": rep_enabled,
+                    "max_chars": mc,
+                    "sections": secs,
+                }
 
     notify = data.get("notify") if isinstance(data.get("notify"), dict) else {}
     notify_mode = str(notify.get("mode") or "telegram").strip().lower()
@@ -423,7 +618,19 @@ def validate_mission(
     )
 
     raw_ver = data.get("schema_version")
-    schema_version = 2 if raw_ver == 2 or notify_mode != "telegram" else 1
+    schema_version = (
+        2
+        if raw_ver == 2 or notify_mode != "telegram" or kind == "synthesis" or trigger != "interval"
+        else 1
+    )
+    norm_sched: dict[str, Any] = {"interval_minutes": interval_minutes}
+    if trigger != "interval" or schema_version == 2:
+        norm_sched["trigger"] = trigger
+    if trigger == "cron":
+        norm_sched["cron"] = cron_expr
+    if trigger == "on_upstream_delta":
+        norm_sched["min_cooldown_minutes"] = min_cooldown_minutes
+
     out = dict(data)
     out["schema_version"] = schema_version
     out["id"] = mid
@@ -431,7 +638,7 @@ def validate_mission(
     out["status"] = status
     out["kind"] = kind
     out["created_at"] = str(data.get("created_at") or iso_now_utc())
-    out["schedule"] = {"interval_minutes": interval_minutes}
+    out["schedule"] = norm_sched
     out["config"] = cfg
     out["relevance_criteria"] = str(data.get("relevance_criteria") or "").strip()
     out["exclusions"] = exclusions[:25]

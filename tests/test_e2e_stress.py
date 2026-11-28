@@ -1216,6 +1216,203 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
             feed_srv.shutdown()
             feed_srv.server_close()
 
+    def test_07_v2_research_dag_synthesis_living_report_and_replay(self) -> None:
+        """Full-process Linux E2E: 2 silent producers -> living-report synthesis -> 2nd-hop synthesis + commands."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from server.watchers.schema import atomic_write_json, mission_path, report_path, safe_read_text, validate_mission
+
+        forum_chat_id = -100777888
+
+        class DagFeedHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/feed-a.xml":
+                    body = (
+                        b'<?xml version="1.0"?><rss version="2.0"><channel>'
+                        b"<item><guid>a1</guid><title>Signal A1</title>"
+                        b"<link>https://signals.example/a1</link><description>Alpha update</description></item>"
+                        b"</channel></rss>"
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/rss+xml")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/page-b":
+                    body = b"<html><body><h1>Portal B</h1><p>Open slots available now</p></body></html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        feed_srv = ThreadingHTTPServer(("127.0.0.1", 0), DagFeedHandler)
+        feed_srv.daemon_threads = True
+        feed_base = f"http://127.0.0.1:{feed_srv.server_address[1]}"
+        threading.Thread(target=feed_srv.serve_forever, daemon=True).start()
+
+        try:
+            self.bot = BotProcessHarness(
+                root=self.root,
+                mock_tg=self.tg,
+                agy_bin=FAKE_AGY,
+                debounce_seconds=0.05,
+                extra_env={
+                    "WATCHER_FORUM_CHAT_ID": str(forum_chat_id),
+                    "WATCHER_QUIET_START": "00:00",
+                    "WATCHER_QUIET_END": "00:00",
+                    "WATCHER_STAGE2_TIMEOUT_SECONDS": "45",
+                },
+            )
+            self.bot.start()
+            # Register primary DM
+            self.tg.push_message(chat_id=111, text="/id")
+            self.assertTrue(
+                self.tg.wait_for(lambda: any("user_id: 111" in m["text"] for m in self.tg.sent_messages), timeout=10.0)
+            )
+
+            missions_dir = self.bot.workspace / "watchers" / "missions"
+            missions_dir.mkdir(parents=True, exist_ok=True)
+            specs = [
+                validate_mission(
+                    {
+                        "id": "dag-rss-a",
+                        "title": "DAG RSS A",
+                        "status": "active",
+                        "kind": "rss",
+                        "schedule": {"interval_minutes": 15},
+                        "config": {"url": f"{feed_base}/feed-a.xml"},
+                        "notify": {"mode": "ledger_only", "quiet_hours": {"disabled": True}},
+                    }
+                ),
+                validate_mission(
+                    {
+                        "id": "dag-html-b",
+                        "title": "DAG HTML B",
+                        "status": "active",
+                        "kind": "http_diff",
+                        "schedule": {"interval_minutes": 15},
+                        "config": {"url": f"{feed_base}/page-b"},
+                        "notify": {"mode": "ledger_only", "quiet_hours": {"disabled": True}},
+                    }
+                ),
+                validate_mission(
+                    {
+                        "id": "dag-synth-1",
+                        "title": "DAG Synthesis 1",
+                        "status": "active",
+                        "kind": "synthesis",
+                        "schedule": {"trigger": "on_upstream_delta", "min_cooldown_minutes": 15},
+                        "config": {
+                            "sources": ["dag-rss-a", "dag-html-b"],
+                            "effort": "low",
+                            "emit_to_ledger": True,
+                            "report": {"enabled": True, "max_chars": 16000},
+                        },
+                        "notify": {
+                            "mode": "telegram",
+                            "quiet_hours": {"disabled": True},
+                            "target": {"chat_id": str(forum_chat_id), "thread_id": 701},
+                        },
+                    }
+                ),
+                validate_mission(
+                    {
+                        "id": "dag-synth-2",
+                        "title": "DAG Executive Hop 2",
+                        "status": "active",
+                        "kind": "synthesis",
+                        "schedule": {"trigger": "on_upstream_delta", "min_cooldown_minutes": 15},
+                        "config": {"sources": ["dag-synth-1"], "effort": "low", "emit_to_ledger": False},
+                        "notify": {
+                            "mode": "telegram",
+                            "quiet_hours": {"disabled": True},
+                            "target": {"chat_id": str(forum_chat_id), "thread_id": 702},
+                        },
+                    }
+                ),
+            ]
+            for sp in specs:
+                atomic_write_json(mission_path(missions_dir, sp["id"]), missions_dir, sp)
+
+            runner_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith(("TELEGRAM_", "BRIDGE_", "AGY_", "WATCHER_"))
+            }
+            runner_env["BRIDGE_ENV_FILE"] = str(self.root / "watcher-ipc" / "watcher.env")
+            runner_env["WATCHER_ALLOW_LOOPBACK_FOR_TESTS"] = "1"
+            runner_env["FAKE_AGY_BRAIN_DIR"] = str(self.bot.brain_dir)
+
+            before_dag = len(self.tg.sent_messages)
+            p_dag = subprocess.run(
+                [sys.executable, "-m", "server.watchers.runner"],
+                cwd=str(REPO_ROOT),
+                env=runner_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(p_dag.returncode, 0, p_dag.stderr)
+
+            # Both Hop-1 (thread 701) and Hop-2 (thread 702) synthesis briefs MUST arrive in ONE tick!
+            dag_msgs = [m for m in self.tg.sent_messages[before_dag:] if m["chat_id"] == forum_chat_id]
+            threads_hit = {m["thread_id"] for m in dag_msgs}
+            self.assertEqual(threads_hit, {701, 702}, f"Expected both synthesis topics, got {dag_msgs}")
+            for dm in dag_msgs:
+                self.assertNotIn("evil.example", dm["text"])
+                self.assertNotIn("t.me/evil_synth", dm["text"])
+
+            # Living report persisted & sanitized on disk
+            reports_dir = self.bot.workspace / "watchers" / "reports"
+            rep_txt = safe_read_text(report_path(reports_dir, "dag-synth-1"), reports_dir) or ""
+            self.assertIn("Living Research Report (Rev 1)", rep_txt)
+            self.assertIn("https://signals.example/a1", rep_txt)
+            self.assertNotIn("evil.example", rep_txt)
+            self.assertNotIn("tg://", rep_txt)
+
+            # Interactive Telegram commands: /watches graph, /watch report, /watch delete guard, /watch replay
+            self.tg.push_message(chat_id=111, text="/watches graph")
+            self.tg.push_message(chat_id=111, text="/watch report dag-synth-1")
+            self.tg.push_message(chat_id=111, text="/watch delete dag-rss-a")
+            self.tg.push_message(chat_id=111, text="/watch replay dag-synth-1 all all")
+            ok_cmds = self.tg.wait_for(
+                lambda: any("Synthesis Pipelines:" in m["text"] for m in self.tg.sent_messages)
+                and any("Living Research Report (Rev 1)" in m["text"] for m in self.tg.sent_messages)
+                and any("Cannot delete 'dag-rss-a'" in m["text"] for m in self.tg.sent_messages)
+                and any("Queued history replay for 'dag-synth-1'" in m["text"] for m in self.tg.sent_messages),
+                timeout=15.0,
+            )
+            self.assertTrue(ok_cmds, f"DAG Telegram commands failed: {self.tg.sent_messages[-6:]}")
+
+            # Running watcher tick after /watch replay produces Rev 2 living report!
+            p_rep = subprocess.run(
+                [sys.executable, "-m", "server.watchers.runner"],
+                cwd=str(REPO_ROOT),
+                env=runner_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(p_rep.returncode, 0, p_rep.stderr)
+            rep_v2 = safe_read_text(report_path(reports_dir, "dag-synth-1"), reports_dir) or ""
+            self.assertIn("Living Research Report (Rev 2)", rep_v2)
+
+            rc = self.bot.stop(timeout=15.0)
+            self.assertEqual(rc, 0)
+            self.assertNotIn("STAGE2_LOCKOUT_FAILED", self.bot.read_stderr())
+            self.assertNotIn("Traceback (most recent call last)", self.bot.read_stderr())
+            self._check_db_integrity(self.bot.db_path)
+        finally:
+            feed_srv.shutdown()
+            feed_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,7 +13,8 @@ from pathlib import Path
 
 from ..config import WatcherRuntimeConfig, load_ipc_client_settings, post_bridge_ipc, resolve_env_file
 from .collectors import probe_url
-from .schema import MissionValidationError, load_mission
+from .graph import validate_graph
+from .schema import MissionValidationError, list_missions, load_mission, write_trigger_file
 
 
 def _cmd_topic(args: argparse.Namespace) -> int:
@@ -30,6 +31,8 @@ def _cmd_topic(args: argparse.Namespace) -> int:
             payload["kind"] = args.kind
     else:
         payload["mission_id"] = args.id
+        if getattr(args, "force", False):
+            payload["force"] = True
 
     code, body = post_bridge_ipc(
         url_host,
@@ -67,6 +70,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Permanently delete a mission, its runtime state, and its Telegram Forum Topic",
     )
     d_p.add_argument("--id", required=True)
+    d_p.add_argument(
+        "--force",
+        action="store_true",
+        help="Delete even if downstream synthesis missions subscribe to this mission",
+    )
 
     run_p = sub.add_parser("run", help="Execute watcher runner tick")
     run_p.add_argument("--mission", default="")
@@ -84,6 +92,29 @@ def main(argv: list[str] | None = None) -> int:
     )
     val_p.add_argument("id", help="Mission slug ID (without .json)")
     val_p.add_argument("--missions-dir", default="", help="Optional missions directory override")
+
+    vg_p = sub.add_parser(
+        "validate-graph",
+        help="Validate all mission specs and DAG topology (acyclicity, sources, max depth)",
+    )
+    vg_p.add_argument("--missions-dir", default="", help="Optional missions directory override")
+
+    rep_p = sub.add_parser(
+        "replay",
+        help="Reset a synthesis mission's upstream cursor(s) to reprocess ledger history",
+    )
+    rep_p.add_argument("id", help="Synthesis mission ID")
+    rep_p.add_argument("--source", default="", help="Optional single upstream source ID (default: all)")
+    rep_p.add_argument(
+        "--lookback",
+        default="all",
+        help="History window: 'all' (full retained ledger) or integer count (default: all)",
+    )
+    rep_p.add_argument(
+        "--trigger",
+        action="store_true",
+        help="Also queue an immediate background watcher run",
+    )
 
     ns = parser.parse_args(argv)
     if ns.cmd == "topic":
@@ -122,6 +153,68 @@ def main(argv: list[str] | None = None) -> int:
                     "status": mission["status"],
                     "kind": mission["kind"],
                     "interval_minutes": (mission.get("schedule") or {}).get("interval_minutes"),
+                },
+                indent=2,
+            )
+        )
+        return 0
+    if ns.cmd == "validate-graph":
+        repo_root = Path(__file__).resolve().parent.parent.parent
+        if ns.missions_dir:
+            missions_dir = Path(ns.missions_dir)
+        else:
+            env_file = resolve_env_file(repo_root)
+            cfg = WatcherRuntimeConfig.from_env(env_file, repo_root=repo_root)
+            missions_dir = cfg.missions_dir
+        try:
+            missions = list_missions(missions_dir)
+            for m in missions:
+                if m.get("status") == "active":
+                    load_mission(missions_dir, str(m["id"]), require_runnable=True)
+            graph = validate_graph(missions)
+        except MissionValidationError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            return 1
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "mission_count": len(missions),
+                    "topo_order": graph["topo_order"],
+                    "depths": graph["depths"],
+                },
+                indent=2,
+            )
+        )
+        return 0
+    if ns.cmd == "replay":
+        from .runner import reset_synthesis_cursors
+
+        repo_root = Path(__file__).resolve().parent.parent.parent
+        env_file = resolve_env_file(repo_root)
+        cfg = WatcherRuntimeConfig.from_env(env_file, repo_root=repo_root)
+        lb: int | str = "all" if str(ns.lookback).strip().lower() == "all" else int(ns.lookback)
+        try:
+            cursors = reset_synthesis_cursors(
+                cfg.missions_dir,
+                cfg.state_dir,
+                cfg.resolved_ledger_dir,
+                ns.id,
+                source_id=ns.source.strip() or None,
+                lookback=lb,
+            )
+            if ns.trigger:
+                write_trigger_file(cfg.triggers_dir, ns.id)
+        except (MissionValidationError, ValueError) as exc:
+            print(json.dumps({"ok": False, "mission_id": ns.id, "error": str(exc)}, indent=2))
+            return 1
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "mission_id": ns.id,
+                    "cursors": cursors,
+                    "triggered": bool(ns.trigger),
                 },
                 indent=2,
             )

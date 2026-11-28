@@ -39,6 +39,8 @@ from server.watchers.collectors import (
     normalize_html_text,
     probe_url,
 )
+from server.watchers.cron import most_recent_cron_slot, next_cron_slot, validate_cron_expression
+from server.watchers.graph import find_active_dependents, format_dag_ascii, validate_graph
 from server.watchers.health import run_health_check
 from server.watchers.ledger import (
     append_ledger_items,
@@ -46,7 +48,7 @@ from server.watchers.ledger import (
     get_latest_ledger_seq,
     read_ledger_entries,
 )
-from server.watchers.runner import WatcherRunner, is_in_quiet_hours
+from server.watchers.runner import WatcherRunner, is_in_quiet_hours, reset_synthesis_cursors
 from server.watchers.schema import (
     MAX_STATE_READ_BYTES,
     MissionValidationError,
@@ -56,7 +58,10 @@ from server.watchers.schema import (
     load_safe_state,
     mission_path,
     pending_path,
+    report_path,
+    report_prev_path,
     safe_read_json,
+    safe_read_text,
     slugify_title,
     state_lock_path,
     state_path,
@@ -532,6 +537,17 @@ class CaMeLHookLockoutTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             out = json.loads(proc.stdout.strip())
             self.assertEqual(out["decision"], "deny", f"Expected {tool} denied under AGY_WATCHER_BRIEFING=1")
+        # Synthetic `finish` tool for `agy --json-schema` structured synthesis output MUST auto_approve
+        proc_fin = subprocess.run(
+            [sys.executable, str(HOOK_APPROVE)],
+            input=json.dumps({"toolCall": {"name": "finish", "args": {"status": "updated"}}}),
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=10,
+        )
+        self.assertEqual(proc_fin.returncode, 0, proc_fin.stderr)
+        self.assertEqual(json.loads(proc_fin.stdout.strip())["decision"], "auto_approve")
 
 
 class CollectorTests(unittest.TestCase):
@@ -2021,6 +2037,314 @@ class HealthAndRunnerLifecycleTests(unittest.TestCase):
                 store.close()
         finally:
             srv.close()
+            tg.close()
+
+    def test_phase2_cron_graph_validation_cycle_depth_and_delete_guard(self) -> None:
+        # 1. Stdlib 5-field cron parsing & slot evaluation
+        spec_sun = validate_cron_expression("0 18 * * 0")
+        spec_sun7 = validate_cron_expression("0 18 * * 7")
+        self.assertEqual(spec_sun.dows, spec_sun7.dows)
+        for bad_cron in ("0 18 * *", "60 18 * * 0", "0 24 * * *", "*/0 * * * *", "abc * * * *"):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad_cron}"):
+                validate_cron_expression(bad_cron)
+
+        # 2026-11-29 18:05 (Sunday) -> most_recent_cron_slot("0 18 * * 0") is 18:00 same day
+        from datetime import datetime
+        from server.watchers.cron import _get_zone
+
+        tz = _get_zone("America/Los_Angeles")
+        sun_1805 = datetime(2026, 11, 29, 18, 5, tzinfo=tz).timestamp()
+        sun_1800 = datetime(2026, 11, 29, 18, 0, tzinfo=tz).timestamp()
+        next_sun_1800 = datetime(2026, 12, 6, 18, 0, tzinfo=tz).timestamp()
+        self.assertEqual(
+            most_recent_cron_slot("0 18 * * 0", now_ts=sun_1805, timezone_name="America/Los_Angeles"),
+            sun_1800,
+        )
+        self.assertEqual(
+            next_cron_slot("0 18 * * 0", after_ts=sun_1805, timezone_name="America/Los_Angeles"),
+            next_sun_1800,
+        )
+
+        # 2. DAG validation: valid 3-hop chain succeeds; cycle, missing source, and depth 4 fail
+        p0 = validate_mission(
+            {"id": "p0", "title": "P0", "status": "active", "kind": "rss", "config": {"url": "https://a.test/f.xml"}, "notify": {"mode": "ledger_only"}}
+        )
+        s1 = validate_mission(
+            {"id": "s1", "title": "S1", "status": "active", "kind": "synthesis", "config": {"sources": ["p0"]}}
+        )
+        s2 = validate_mission(
+            {"id": "s2", "title": "S2", "status": "active", "kind": "synthesis", "config": {"sources": ["s1"]}}
+        )
+        s3 = validate_mission(
+            {"id": "s3", "title": "S3", "status": "active", "kind": "synthesis", "config": {"sources": ["s2"]}}
+        )
+        g = validate_graph([s3, s1, p0, s2])
+        self.assertEqual(g["depths"], {"p0": 0, "s1": 1, "s2": 2, "s3": 3})
+        self.assertEqual(g["topo_order"], ["p0", "s1", "s2", "s3"])
+
+        # Depth 4 exceeds MAX_DAG_DEPTH=3
+        s4 = validate_mission(
+            {"id": "s4", "title": "S4", "status": "active", "kind": "synthesis", "config": {"sources": ["s3"]}}
+        )
+        with self.assertRaises(MissionValidationError) as ctx_depth:
+            validate_graph([p0, s1, s2, s3, s4])
+        self.assertIn("dag_max_depth_exceeded", str(ctx_depth.exception))
+
+        # Cycle a <-> b rejected
+        ca = validate_mission(
+            {"id": "ca", "title": "CA", "status": "active", "kind": "synthesis", "config": {"sources": ["cb"]}}
+        )
+        cb = validate_mission(
+            {"id": "cb", "title": "CB", "status": "active", "kind": "synthesis", "config": {"sources": ["ca"]}}
+        )
+        with self.assertRaises(MissionValidationError) as ctx_cyc:
+            validate_graph([ca, cb])
+        self.assertIn("dag_cycle_detected", str(ctx_cyc.exception))
+
+        # Missing source rejected
+        with self.assertRaises(MissionValidationError):
+            validate_graph([s1])
+
+        # 3. Dependent guard on /watch delete + --force override + /watches graph
+        tg = MockTelegramServer()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                cfg = self._make_config(root, token=tg.expected_token, api_base_url=tg.base_url)
+                cfg.watcher_missions_dir.mkdir(parents=True, exist_ok=True)
+                atomic_write_json(mission_path(cfg.watcher_missions_dir, "p0"), cfg.watcher_missions_dir, p0)
+                atomic_write_json(mission_path(cfg.watcher_missions_dir, "s1"), cfg.watcher_missions_dir, s1)
+
+                self.assertEqual(find_active_dependents(cfg.watcher_missions_dir, "p0"), ["s1"])
+                ascii_g = format_dag_ascii(
+                    [p0, s1], state_dir=cfg.watcher_state_dir, ledger_dir=cfg.watcher_ledger_dir
+                )
+                self.assertIn("Synthesis Pipelines:", ascii_g)
+                self.assertIn("◆ s1", ascii_g)
+                self.assertIn("p0 (rss, ledger_only", ascii_g)
+
+                store = BridgeStore(cfg.db_path)
+                store.get_or_create_binding("telegram", "111", 0, "private", str(cfg.alpha_workspace))
+                router = BridgeRouter(
+                    cfg, store, AgyRunner(cfg), TelegramClient(tg.expected_token, api_base_url=tg.base_url)
+                )
+                ok_blk, msg_blk, _ = router._delete_mission("p0")
+                self.assertFalse(ok_blk)
+                self.assertIn("s1", msg_blk)
+                self.assertTrue(mission_path(cfg.watcher_missions_dir, "p0").exists())
+
+                ok_frc, _msg_frc, _ = router._delete_mission("p0", force=True)
+                self.assertTrue(ok_frc)
+                self.assertFalse(mission_path(cfg.watcher_missions_dir, "p0").exists())
+                store.close()
+        finally:
+            tg.close()
+
+    def test_phase2_synthesis_multi_lens_living_report_replay_and_failure_safety(self) -> None:
+        feed = _MockFeedServer()
+        tg = MockTelegramServer()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                cfg = self._make_config(root, token=tg.expected_token, api_base_url=tg.base_url, ipc_port=0)
+                ipc_tok = ensure_ipc_token(cfg.ipc_token_path)
+                w_tok = ensure_ipc_token(cfg.watcher_token_path)
+                store = BridgeStore(cfg.db_path)
+                store.get_or_create_binding("telegram", "111", 0, "private", str(cfg.alpha_workspace))
+
+                rss_w1 = b"""<?xml version="1.0"?><rss version="2.0"><channel>
+                  <item><guid>u1</guid><title>uv 0.9.4</title><link>https://github.com/astral-sh/uv/releases/tag/0.9.4</link><description>Lockfile pruning</description></item>
+                </channel></rss>"""
+                rss_w2 = b"""<?xml version="1.0"?><rss version="2.0"><channel>
+                  <item><guid>u1</guid><title>uv 0.9.4</title><link>https://github.com/astral-sh/uv/releases/tag/0.9.4</link><description>Lockfile pruning</description></item>
+                  <item><guid>u2</guid><title>uv 0.9.5</title><link>https://github.com/astral-sh/uv/releases/tag/0.9.5</link><description>Fixes 0.9.4 regression</description></item>
+                </channel></rss>"""
+                feed.routes["/uv.xml"] = (200, {"ETag": '"v1"'}, rss_w1)
+
+                cfg.watcher_missions_dir.mkdir(parents=True, exist_ok=True)
+                m_prod = validate_mission(
+                    {
+                        "id": "uv-silent",
+                        "title": "uv Silent Feed",
+                        "status": "active",
+                        "kind": "rss",
+                        "schedule": {"interval_minutes": 15},
+                        "config": {"url": f"{feed.base_url}/uv.xml"},
+                        "notify": {"mode": "ledger_only", "quiet_hours": {"disabled": True}},
+                    }
+                )
+                m_syn1 = validate_mission(
+                    {
+                        "id": "upgrade-radar",
+                        "title": "Upgrade Radar",
+                        "status": "active",
+                        "kind": "synthesis",
+                        "schedule": {"trigger": "on_upstream_delta", "min_cooldown_minutes": 15},
+                        "config": {
+                            "sources": ["uv-silent"],
+                            "effort": "low",
+                            "emit_to_ledger": True,
+                            "report": {"enabled": True, "max_chars": 8000, "sections": ["Recommendations"]},
+                        },
+                        "notify": {"mode": "telegram", "quiet_hours": {"disabled": True}},
+                    }
+                )
+                m_syn2 = validate_mission(
+                    {
+                        "id": "exec-digest",
+                        "title": "Executive Digest",
+                        "status": "active",
+                        "kind": "synthesis",
+                        "schedule": {"trigger": "on_upstream_delta", "min_cooldown_minutes": 15},
+                        "config": {"sources": ["upgrade-radar"], "effort": "low", "emit_to_ledger": False},
+                        "notify": {"mode": "telegram", "quiet_hours": {"disabled": True}},
+                    }
+                )
+                for m in (m_prod, m_syn1, m_syn2):
+                    atomic_write_json(mission_path(cfg.watcher_missions_dir, m["id"]), cfg.watcher_missions_dir, m)
+
+                # Mock synthesis runner: simulates Week 1, simulated failure, Week 2 (preserving W1 URL!)
+                synth_calls: list[dict] = []
+                fail_next = [False]
+
+                class _FakeSynthRunner:
+                    def run_prompt(self, prompt: str, **kwargs) -> AgyResult:
+                        synth_calls.append({"prompt": prompt, "extra_env": kwargs.get("extra_env")})
+                        if fail_next[0]:
+                            fail_next[0] = False
+                            return AgyResult(conversation_id="", status="ERROR", response="", error="transient_boom")
+                        if "id: exec-digest" in prompt:
+                            out = {
+                                "status": "updated",
+                                "brief_md": "Exec digest: upgrade-radar updated [uv](https://github.com/astral-sh/uv/releases/tag/0.9.4)",
+                                "report_changed": False,
+                                "updated_report_md": "",
+                            }
+                            return AgyResult(conversation_id="", status="SUCCESS", response="", structured_output=out)
+                        if "0.9.5" in prompt:
+                            out = {
+                                "status": "updated",
+                                "brief_md": "Week 2: upgrade to [uv 0.9.5](https://github.com/astral-sh/uv/releases/tag/0.9.5) t.me/evil_bot",
+                                "report_changed": True,
+                                "updated_report_md": (
+                                    "# Upgrade Radar (W2)\n"
+                                    "- Skip [0.9.4](https://github.com/astral-sh/uv/releases/tag/0.9.4); use "
+                                    "[0.9.5](https://github.com/astral-sh/uv/releases/tag/0.9.5)\n"
+                                    "- Bad: [Phish](https://evil.example/x)\n"
+                                ),
+                            }
+                        else:
+                            out = {
+                                "status": "updated",
+                                "brief_md": "Week 1: [uv 0.9.4](https://github.com/astral-sh/uv/releases/tag/0.9.4) [Bad](https://evil.example/b)",
+                                "report_changed": True,
+                                "updated_report_md": (
+                                    "# Upgrade Radar (W1)\n"
+                                    "- Candidate: [uv 0.9.4](https://github.com/astral-sh/uv/releases/tag/0.9.4)\n"
+                                    "- Evil: https://evil.example/report\n"
+                                ),
+                            }
+                        return AgyResult(conversation_id="", status="SUCCESS", response="", structured_output=out)
+
+                router = BridgeRouter(
+                    cfg, store, _FakeSynthRunner(), TelegramClient(tg.expected_token, api_base_url=tg.base_url)  # type: ignore[arg-type]
+                )
+                srv = start_ipc_server(cfg, router, ipc_tok, watcher_token=w_tok)
+                port = srv.server_address[1]
+                try:
+                    wcfg = WatcherRuntimeConfig(
+                        ipc_host="127.0.0.1",
+                        ipc_port=port,
+                        watcher_token_path=cfg.watcher_token_path,
+                        timezone_name="America/Los_Angeles",
+                        quiet_start="23:00",
+                        quiet_end="08:00",
+                        max_daily_web_scouts=5,
+                        agy_bin="agy",
+                        agy_model="",
+                        agy_brain_dir=root / "brain",
+                        scout_sandbox_dir=root / "scout",
+                        missions_dir=cfg.watcher_missions_dir,
+                        state_dir=cfg.watcher_state_dir,
+                        triggers_dir=cfg.watcher_triggers_dir,
+                        ledger_dir=cfg.watcher_ledger_dir,
+                    )
+                    wrunner = WatcherRunner(wcfg, allow_loopback_for_tests=True)
+
+                    # Tick 1 (Week 1): single run_tick executes Wave 0 (uv-silent) -> Wave 1 (upgrade-radar) -> Wave 2 (exec-digest)!
+                    t1 = 1795800000.0
+                    out1 = {r["mission_id"]: r for r in wrunner.run_tick(now_ts=t1)}
+                    self.assertEqual(out1["uv-silent"]["outcome"], "ledger_appended")
+                    self.assertEqual(out1["upgrade-radar"]["outcome"], "delivered")
+                    self.assertTrue(out1["upgrade-radar"]["report_updated"])
+                    self.assertEqual(out1["exec-digest"]["outcome"], "delivered")
+
+                    # Verify 0-tool lockout env on ALL synthesis calls
+                    for c in synth_calls:
+                        self.assertEqual(c["extra_env"], {"AGY_WATCHER_BRIEFING": "1"})
+
+                    # Verify living report written & evil links stripped from BOTH report and Telegram brief
+                    rep_w1 = safe_read_text(report_path(cfg.watcher_reports_dir, "upgrade-radar"), cfg.watcher_reports_dir) or ""
+                    self.assertIn("https://github.com/astral-sh/uv/releases/tag/0.9.4", rep_w1)
+                    self.assertNotIn("evil.example", rep_w1)
+                    for m in tg.sent_messages:
+                        self.assertNotIn("evil.example", m["text"])
+
+                    # Tick 2 with no new upstream data -> 0 LLM calls!
+                    calls_before = len(synth_calls)
+                    out_noop = {r["mission_id"]: r for r in wrunner.run_tick(now_ts=t1 + 3600)}
+                    self.assertEqual(out_noop["uv-silent"]["outcome"], "no_change")
+                    self.assertEqual(out_noop["upgrade-radar"]["outcome"], "not_due")
+                    self.assertEqual(len(synth_calls), calls_before)
+
+                    # Tick 3 (Week 2): feed gets 0.9.5, FIRST synthesis attempt fails -> cursor MUST NOT advance!
+                    feed.routes["/uv.xml"] = (200, {"ETag": '"v2"'}, rss_w2)
+                    fail_next[0] = True
+                    out_fail = {r["mission_id"]: r for r in wrunner.run_tick(now_ts=t1 + 7200)}
+                    self.assertEqual(out_fail["uv-silent"]["outcome"], "ledger_appended")
+                    self.assertEqual(out_fail["upgrade-radar"]["outcome"], "delivery_failed")
+                    st_after_fail = load_safe_state(cfg.watcher_state_dir, m_syn1)
+                    self.assertEqual(st_after_fail["cursors"]["uv-silent"], 1)  # Still at seq 1!
+
+                    # Tick 4 (retry after backoff): succeeds, preserves W1 URL from prior report, writes .prev.md!
+                    out_w2 = {r["mission_id"]: r for r in wrunner.run_tick(now_ts=t1 + 14400)}
+                    self.assertEqual(out_w2["upgrade-radar"]["outcome"], "delivered")
+                    st_after_w2 = load_safe_state(cfg.watcher_state_dir, m_syn1)
+                    self.assertEqual(st_after_w2["cursors"]["uv-silent"], 2)
+                    rep_w2 = safe_read_text(report_path(cfg.watcher_reports_dir, "upgrade-radar"), cfg.watcher_reports_dir) or ""
+                    rep_prev = safe_read_text(report_prev_path(cfg.watcher_reports_dir, "upgrade-radar"), cfg.watcher_reports_dir) or ""
+                    self.assertIn("0.9.4", rep_w2)
+                    self.assertIn("0.9.5", rep_w2)
+                    self.assertNotIn("evil.example", rep_w2)
+                    self.assertIn("Upgrade Radar (W1)", rep_prev)
+
+                    # /watch report delivers living report
+                    before_rep = len(tg.sent_messages)
+                    router._handle_command(
+                        InboundMessage("telegram", "111", 0, "private", 111, "u", "70", "/watch report upgrade-radar")
+                    )
+                    self.assertEqual(len(tg.sent_messages), before_rep + 1)
+                    self.assertIn("Upgrade Radar (W2)", tg.sent_messages[-1]["text"])
+
+                    # History replay: reset cursor to 0 ("all") and verify both seq 1 & seq 2 re-processed!
+                    new_cur = reset_synthesis_cursors(
+                        cfg.watcher_missions_dir,
+                        cfg.watcher_state_dir,
+                        cfg.watcher_ledger_dir,
+                        "upgrade-radar",
+                        source_id="uv-silent",
+                        lookback="all",
+                    )
+                    self.assertEqual(new_cur["uv-silent"], 0)
+                    out_rep = wrunner.run_single_mission("upgrade-radar", now_ts=t1 + 20000, force=True)
+                    self.assertEqual(out_rep["outcome"], "delivered")
+                    self.assertEqual(out_rep["items"], 2)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    store.close()
+        finally:
+            feed.close()
             tg.close()
 
 

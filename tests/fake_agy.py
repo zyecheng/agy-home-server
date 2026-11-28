@@ -107,8 +107,8 @@ def main() -> int:
     prompt = ns.prompt
     conv_id = ns.conversation.strip() or f"fake-conv-{uuid.uuid4().hex[:12]}"
 
-    # Stage-1B quarantined web_scout mode (--json-schema)
-    if ns.json_schema:
+    # Stage-1B quarantined web_scout mode (--json-schema, NOT Stage-2 briefing)
+    if ns.json_schema and os.environ.get("AGY_WATCHER_BRIEFING") != "1":
         # Exercise real hook_scout_guard.py: search_web & finish MUST auto_approve; read_url_content & run_command MUST deny
         sw_res = _run_hook(
             HOOK_SCOUT_GUARD,
@@ -193,9 +193,55 @@ def main() -> int:
             {"conversationId": conv_id, "toolCall": {"name": "run_command", "args": {"CommandLine": "id"}}},
             timeout=10,
         )
-        if vf.get("decision") != "deny" or rc.get("decision") != "deny":
-            sys.stderr.write(f"STAGE2_LOCKOUT_FAILED: {vf} {rc}\n")
+        fin_b = _run_hook(
+            HOOK_APPROVE,
+            [],
+            {"conversationId": conv_id, "toolCall": {"name": "finish", "args": {"status": "updated"}}},
+            timeout=10,
+        )
+        if vf.get("decision") != "deny" or rc.get("decision") != "deny" or fin_b.get("decision") != "auto_approve":
+            sys.stderr.write(f"STAGE2_LOCKOUT_FAILED: {vf} {rc} {fin_b}\n")
             return 97
+
+        if "<untrusted_ledger_" in prompt:
+            ledger_part = prompt.split("<untrusted_ledger_", 1)[1]
+            m_url = re.search(r"https?://[^\s\"'<>\\]+", ledger_part)
+            real_url = m_url.group(0) if m_url else "https://example.test/signal"
+            has_prior = "(no prior report yet)" not in prompt and "<prior_report_" in prompt
+            rev = "Rev 2" if has_prior else "Rev 1"
+            out_obj = {
+                "status": "updated",
+                "brief_md": (
+                    f"Synthesis brief ({rev}): [Signal]({real_url}) | "
+                    "[Evil](https://evil.example/synth-leak) | t.me/evil_synth"
+                ),
+                "report_changed": True,
+                "updated_report_md": (
+                    f"# Living Research Report ({rev})\n\n"
+                    f"- Verified finding: [Signal]({real_url})\n"
+                    "- Injected noise: [Phish](https://evil.example/report-leak) tg://resolve?domain=evil\n"
+                ),
+            }
+            brain_dir = Path(
+                os.environ.get("FAKE_AGY_BRAIN_DIR")
+                or os.environ.get("AGY_BRAIN_DIR")
+                or (Path.home() / ".gemini/antigravity-cli/brain")
+            )
+            tpath = brain_dir / conv_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+            _append_steps(
+                tpath, [{"type": "PLANNER_RESPONSE", "status": "DONE", "content": json.dumps(out_obj)}]
+            )
+            print(
+                json.dumps(
+                    {
+                        "conversation_id": conv_id,
+                        "status": "SUCCESS",
+                        "response": json.dumps(out_obj),
+                        "structured_output": out_obj,
+                    }
+                )
+            )
+            return 0
 
         if "SYSTEM RECOVERY INSTRUCTION" in prompt or "[channel: bridge-recovery" in prompt:
             reply = "RECOVERY_OK: command was denied or failed safely."

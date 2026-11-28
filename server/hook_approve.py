@@ -153,8 +153,17 @@ def _emit(decision: str, reason: str = "") -> int:
 
 
 def main() -> int:
-    # 1. CaMeL Stage-2 watcher briefing lockout: evaluated FIRST, denies 100% of tools
+    # 1. CaMeL Stage-2 watcher briefing lockout: evaluated FIRST, denies 100% of real tools
+    #    (allows ONLY the synthetic `finish` tool used by `agy --json-schema` structured output).
     if os.environ.get("AGY_WATCHER_BRIEFING", "") == "1":
+        try:
+            raw_b = sys.stdin.read().strip()
+            payload_b = json.loads(raw_b) if raw_b else {}
+            tc_b = payload_b.get("toolCall") if isinstance(payload_b, dict) else None
+            if isinstance(tc_b, dict) and str(tc_b.get("name") or "").strip() == "finish":
+                return _emit("auto_approve")
+        except Exception:
+            pass
         return _emit(
             "deny",
             "All tools are disabled during watcher briefing (AGY_WATCHER_BRIEFING=1).",
