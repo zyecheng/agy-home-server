@@ -2,21 +2,26 @@
 
 # Alpha 24/7 Home AI Server — Architecture & Design Document
 
-> **Status:** v1.3 Hardened + Interactive Approvals + Crash-Recovery Watchdog + Full E2E/Stress Suite on Staging VM (`agy-staging`)  
+> **Status:** v2.1 Incremental Research & Synthesis DAG Kernel + Mantis Waves 1–2 Hardening + Full Tier 1 & Tier 2 E2E Verified on `agy-staging`  
 > **Repository:** `agy-home-server`  
-> **Last Updated:** 2026-11-26
+> **Related:** [WATCHER_DESIGN.md](WATCHER_DESIGN.md)  
+> **Last Updated:** 2026-11-28
 
 ---
 
-## 1. Goals & Design Principles
+## 1. Goals & Architectural Reframing
 
-Build a reliable, 24/7 personal home AI server powered by Antigravity CLI (`agy`) with a dedicated **Alpha** persona, staged first on a disposable VirtualBox Ubuntu 24.04 VM (`agy-staging`) and designed for lift-and-shift deployment to physical hardware (**HP Elite 600 G9 Mini PC**: i5-12500T, 24 GB RAM, 256 GB NVMe, Intel vPro/AMT).
+Build a reliable, 24/7 personal **incremental research & synthesis DAG kernel** powered by the Antigravity CLI (`agy`) with a dedicated **Alpha** persona, staged first on a disposable VirtualBox Ubuntu 24.04 VM (`agy-staging`) and designed for lift-and-shift deployment to physical hardware (**HP Elite 600 G9 Mini PC**: i5-12500T, 24 GB RAM, 256 GB NVMe, Intel vPro/AMT).
 
-Core principles:
-- **Thin, zero-dependency runtime:** Bridge runs purely on Python 3.12 stdlib + SQLite (WAL) — fast startup, low memory footprint (~25 MB for the bridge, ~300 MB total idle VM RAM).
-- **Native Antigravity customization:** Persona (`GEMINI.md`), SSH synchronization (`hooks.json`), and workspace automation (`.agents/skills/staging-vm/`) use Antigravity's built-in primitives rather than external wrapper frameworks.
-- **Transcript as source of truth:** All turns (Telegram, SSH, or proactive watchers) flow into `agy`'s persistent `transcript_full.jsonl` / `transcript.jsonl`, enabling deterministic deduplication, SSH-to-Telegram mirroring, and structured failure recovery.
-- **Defense-in-depth security:** Mandatory user allowlisting (`TELEGRAM_ALLOWED_USER_IDS`), scrubbed child process environments (no bot token leakage), authenticated loopback IPC (`X-Bridge-Token` + `application/json`), canonical `transcriptPath` containment, and `systemd` service sandboxing (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `InaccessiblePaths=/home/agy/.ssh`).
+In v2, the system cleanly separates two layers:
+- **Core Kernel (Channel-Agnostic, Durable):** Operates indefinitely over mutable external real-world state. Upstream producers (`rss`, `github_releases`, `http_diff`, `web_scout`) acquire and deduplicate external deltas into append-only ledgers (`watchers/ledger/<id>.jsonl`); downstream `synthesis` nodes subscribe to `1..8` upstream ledgers (up to DAG depth `3`) with independent consumer cursors, heterogeneous triggers (`interval`, 5-field `cron`, `on_upstream_delta`), analytical lenses, and optional **living Markdown research reports** (`watchers/reports/<id>.md`).
+- **Pluggable UI / Channel Adapters:** Telegram (`server/channels/telegram_adapter.py`: DM, Forum Topics, Unbound Planning Topics, inline `[Approve]`/`[Deny]` buttons) and SSH (`alpha-ssh`) are the first two adapters connected to the core kernel, leaving clean seams (`CoreDeliveryEvent`, `TopicBindResult`) for future Web, Voice, or Meeting adapters.
+
+Core engineering principles:
+- **Thin, zero-dependency runtime:** Runs purely on Python 3.12 stdlib + SQLite (WAL) — fast startup, low memory footprint (~25 MB for the bridge, ~300 MB total idle VM RAM).
+- **Native Antigravity customization:** Persona (`GEMINI.md`), SSH synchronization & tool governance (`hooks.json`), and split operational skills (`plan-research-dag`, `manage-missions`) use Antigravity's built-in primitives.
+- **Transcript as source of truth:** Interactive turns (Telegram or SSH) flow into `agy`'s persistent `transcript_full.jsonl` / `transcript.jsonl`, enabling deterministic deduplication, SSH-to-Telegram mirroring, and structured failure recovery.
+- **End-to-end CaMeL & defense-in-depth security (Mantis Waves 1–2):** Mandatory user allowlisting (`TELEGRAM_ALLOWED_USER_IDS`), scrubbed child environments, authenticated loopback IPC (`ipc.token` vs. least-privilege `watcher.token`), canonical path containment, multi-hop taint isolation (hard-denying `watchers/state` and `watchers/ledger` in interactive Alpha; 0-tool Stage-2/synthesis turns; closed-world URL allowlisting; IP-pinned SSRF + IPv6 6to4/Teredo/NAT64 blocking), and 3-domain `systemd` sandboxing.
 
 ---
 
@@ -24,241 +29,211 @@ Core principles:
 
 ```mermaid
 flowchart LR
-    subgraph User["User Surfaces"]
-        TG_DM["Telegram 1:1 DM\n(Casual / Watchers / Alerts)"]
-        TG_SG["Telegram Supergroup\n(Forum Topics = 1 Thread / Conv)"]
+    subgraph User["User Surfaces / Adapters"]
+        TG_DM["Telegram 1:1 DM\n(Casual / Health Alerts / Deep Links)"]
+        TG_SG["Telegram Supergroup\n(Unbound Plan Topics & Mission Topics)"]
         SSH["Manual SSH Terminal\n(alpha-ssh dm | topic)"]
-        WATCH["Local Watchers\n(systemd timers / cron)"]
+        FUTURE["Future UI Adapters\n(Web / Voice / Meeting)"]
     end
 
     subgraph Server["Ubuntu 24.04 Server (agy-staging / HP Elite 600 G9)"]
-        subgraph Bridge["agy-telegram.service (Python 3.12, systemd Type=notify + hardened)"]
-            POLL["Telegram Long-Poller\n(getUpdates: message + callback_query\n+ sd_notify WATCHDOG=1)"]
-            ROUTER["BridgeRouter\n(Debounce + Endpoint Lock + Commands\n+ Startup Reconciliation)"]
+        subgraph Bridge["agy-telegram.service (Trusted Host, Type=notify + Watchdog)"]
+            POLL["Telegram Long-Poller\n(getUpdates: message + callback_query\n+ forum_topic_closed/reopened)"]
+            ROUTER["BridgeRouter & DAG Control Plane\n(Debounce + Endpoint Lock + Commands\n+ Synthesis / Dry-Run / Startup Recovery)"]
+            ADAPTER["TelegramChannelAdapter\n(create/edit/close/reopen/deleteForumTopic\n+ HTML/Markdown .md delivery)"]
             APPROVE["ApprovalManager\n(Lock-Free, Single-Use Nonce, 120s Fail-Closed)"]
-            IPC["Auth Localhost HTTP IPC\n127.0.0.1:8765 (X-Bridge-Token)\n(/health, /hook, /approve, /watcher)"]
-            FAIL["Failure Analyzer\n(Stage 1 Evidence + Stage 2 Recovery)"]
-            TGC["TelegramClient\n(Retry/429, Inline <=3500c / .md >3500c\n+ Inline Keyboards & Callbacks)"]
+            IPC["Auth Loopback HTTP IPC (127.0.0.1:8765)\n(/health, /hook, /approve,\n/watcher, /watcher/topic, /watcher/dry-run)"]
+            FAIL["Failure Analyzer\n(Stage 1 Evidence + Stage 2 0-Tool Recovery)"]
+        end
+
+        subgraph Watcher["agy-watcher.service (.timer + .path, Unprivileged, No Secrets)"]
+            RUNNER["DAG Runner (Topo-Ordered)\nTier-A Collectors + Tier-B web_scout\n+ Synthesis Scheduler (cron / delta)"]
+            LEDGER[("watchers/ledger/*.jsonl\n(Append-Only, Monotonic seq, 0600)")]
+            STATE[("watchers/state/*.state.json\n& *.pending.json")]
+        end
+
+        subgraph Health["agy-health.service (.timer, 0 LLM)"]
+            HMON["Host Health + Online SQLite Backup\n(Direct TelegramClient alerts)"]
         end
 
         DB[("SQLite WAL (0600)\n~/agy-server/data/bridge.db")]
+        REPORTS[("watchers/reports/*.md\n& .history/<id>/ (Vetted, 0600)")]
+        MISSIONS[("watchers/missions/*.json\n(Authoritative DAG Specs)")]
 
-        subgraph AGY["Antigravity CLI Runtime (~/alpha-assistant/)"]
-            CLI["agy -p --conversation &lt;id&gt;\n(Scrubbed env, --output-format json)"]
-            GEMINI["GEMINI.md (RO)\n(Alpha Bilingual Persona)"]
-            HOOKS[".agents/hooks.json (RO)\n(PreInvocation + Stop + PreToolUse)"]
-            LOG[("transcript_full.jsonl\n&amp; transcript.jsonl")]
+        subgraph AGY["Antigravity CLI Runtime (~/alpha-assistant/ & ~/agy-scout-sandbox/)"]
+            CLI["agy -p (Interactive / Ephemeral 0-Tool\n/ Quarantined Scout)"]
+            HOOKS["hooks.json\n(hook_notify.py, hook_approve.py,\nhook_scout_guard.py)"]
+            LOG[("transcript_full.jsonl")]
         end
     end
 
-    TG_DM <-->|HTTPS Long-Poll / Bot API| POLL
-    TG_SG <-->|HTTPS Long-Poll / Bot API| POLL
+    TG_DM <-->|HTTPS Long-Poll| POLL
+    TG_SG <-->|HTTPS Long-Poll| POLL
     POLL --> ROUTER
     ROUTER <--> DB
     ROUTER --> APPROVE
-    APPROVE --> TGC
+    ROUTER --> ADAPTER
+    APPROVE --> ADAPTER
+    ADAPTER --> TG_DM
+    ADAPTER --> TG_SG
+    ADAPTER -.-> FUTURE
+    ROUTER <--> MISSIONS
+    ROUTER --> REPORTS
     ROUTER --> CLI
-    CLI --- GEMINI
-    CLI --> LOG
-    CLI --> HOOKS
     ROUTER --> FAIL
-    FAIL --> LOG
-    FAIL --> CLI
-    ROUTER --> TGC
-    TGC -->|sendMessage / sendDocument / editMessageText| TG_DM
-    TGC -->|sendMessage / sendDocument / editMessageText| TG_SG
-
-    SSH -->|agy --conversation &lt;id&gt;| CLI
-    HOOKS -->|hook_notify.py POST /hook| IPC
-    HOOKS -->|hook_approve.py POST /approve| IPC
+    CLI --> HOOKS
+    CLI --> LOG
+    SSH -->|agy --conversation| CLI
+    HOOKS -->|POST /hook & /approve| IPC
     IPC --> ROUTER
-    WATCH -->|POST /watcher + X-Bridge-Token| IPC
+    RUNNER -->|read-only| MISSIONS
+    RUNNER <--> STATE
+    RUNNER <--> LEDGER
+    RUNNER -->|POST /watcher + watcher.token| IPC
+    HMON -->|Direct Bot API| TG_DM
 ```
 
 ---
 
-## 3. Two-Instance Workspace Layout & Isolation
+## 3. Workspace Layout & Three-Domain `systemd` Isolation
 
-To keep personal Alpha interactions isolated from plain engineering/admin work and prevent agent turns from tampering with secrets or escalating privileges:
+To keep personal Alpha interactions isolated from untrusted web ingestion and prevent any agent turn from tampering with secrets or escalating privileges, the server runs **three distinct `systemd` service domains**:
 
 ```text
 /home/agy/
 ├── alpha-assistant/                 # Dedicated Alpha workspace (CWD for bridge & alpha-ssh)
-│   ├── GEMINI.md                    # Read-only to systemd service; Alpha bilingual persona
-│   ├── .agents/
-│   │   └── hooks.json               # Read-only to systemd service; PreInvocation + Stop + PreToolUse hooks
+│   ├── GEMINI.md                    # Read-only to agy-telegram; Alpha bilingual persona
+│   ├── .agents/                     # Read-only to agy-telegram
+│   │   ├── hooks.json               # PreInvocation + Stop + PreToolUse hooks
+│   │   └── skills/
+│   │       ├── plan-research-dag/   # Goal-first DAG scoping, probing, dry-run, topic binding
+│   │       └── manage-missions/     # In-thread refinement, rewiring, replay, archive/delete
+│   ├── watchers/
+│   │   ├── missions/*.json          # Authoritative v1/v2 DAG specs (RO to agy-watcher)
+│   │   ├── ledger/*.jsonl           # Append-only per-node ledgers (0700 dir, 0600 files; hard-denied in Alpha)
+│   │   ├── reports/                 # Vetted living Markdown reports (0600; written ONLY by agy-telegram)
+│   │   │   └── .history/<id>/       # 5-version rolling report snapshots
+│   │   ├── state/                   # Per-node metadata (*.state.json), *.pending.json, *.lock (hard-denied in Alpha)
+│   │   └── triggers/                # Bridge-written *.req files waking agy-watcher-run.path
 │   ├── memory/                      # (Reserved) USER.md / MEMORY.md / STATE.md
 │   └── inbox/                       # Staged multimodal attachments per conv_id / binding (0600, TTL-pruned)
-├── agy-server/                      # Read-only to systemd service (except data/)
-│   ├── .env                         # 0600 secrets (loaded directly, never exported to child env)
-│   ├── data/                        # 0700 writable runtime directory
+├── agy-scout-sandbox/               # Read-only quarantined workspace for Tier-B web_scout
+│   └── .agents/
+│       ├── hooks.json               # PreToolUse -> hook_scout_guard.py (ONLY search_web & finish)
+│       └── settings.json            # Pinned strict CLI review policy
+├── agy-server/                      # Read-only code directory (except data/ and watcher-ipc/)
+│   ├── .env                         # 0600 secrets (never exported to child env; inaccessible to agy-watcher)
+│   ├── data/                        # 0700 writable runtime directory (inaccessible to agy-watcher)
 │   │   ├── bridge.db                # 0600 SQLite WAL database
-│   │   └── ipc.token                # 0600 shared secret for localhost IPC auth
-│   ├── server/                      # Python bridge package
-│   ├── systemd/                     # Hardened systemd unit template
-│   └── tests/                       # Unit & integration tests
+│   │   ├── ipc.token                # 0600 full-control localhost IPC token
+│   │   ├── health_state.json        # 0600 health cooldown state
+│   │   └── backups/                 # Daily online SQLite backups (0600, 7-day rotation)
+│   ├── watcher-ipc/                 # 0700 bridge-written, RO to agy-watcher
+│   │   ├── watcher.token            # 0600 least-privilege token (accepted ONLY on POST /watcher)
+│   │   └── watcher.env              # 0600 non-secret watcher runtime settings
+│   ├── server/                      # Python bridge, channel adapter, and watcher DAG kernel
+│   ├── systemd/                     # Hardened systemd unit templates
+│   └── tests/                       # Unit, security, Tier 1 E2E/stress, and Tier 2 live-agy E2E
 └── .gemini/antigravity-cli/
     ├── antigravity-oauth-token      # 0600 persisted Google OAuth refresh token (survives reboot)
-    ├── settings.json                # CLI permission & workspace settings
+    ├── settings.json                # Read-only to services; CLI permission policy
     └── brain/<conv_id>/.system_generated/logs/
         ├── transcript.jsonl         # Compact trajectory log
         └── transcript_full.jsonl    # Full untruncated trajectory log (preferred by bridge)
 ```
 
-**Service Isolation (`systemd/agy-telegram.service`):**
-- `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, `CapabilityBoundingSet=` block `sudo` escalation from any bridge-spawned `agy` subprocess even when the `agy` OS user has `sudo` for SSH admin deploys.
-- `ProtectSystem=strict`, `PrivateTmp=yes`, `UMask=0077`, `InaccessiblePaths=/home/agy/.ssh`, `ReadOnlyPaths=/home/agy/agy-server /home/agy/alpha-assistant/.agents/hooks.json /home/agy/alpha-assistant/GEMINI.md`, and `ReadWritePaths=/home/agy/agy-server/data /home/agy/alpha-assistant /home/agy/.gemini/antigravity-cli`.
-- **Crash & Hang Recovery:** `Type=notify` + `NotifyAccess=main` + `WatchdogSec=120` (stdlib `sd_notify` heartbeat every poll loop), `Restart=always`, `RestartSec=5`, `StartLimitIntervalSec=300` / `StartLimitBurst=15`, `KillMode=control-group`, and `OOMScoreAdjust=-200`. On startup, `bot.py` reconciles any finished-but-undelivered transcript steps (`step_index > last_mirrored_step`) and, if `kv_state.clean_shutdown == "0"` (previous `SIGKILL`/OOM/power loss), sends a silent recovery notice to the primary DM.
-- **Production hardening (HP Elite 600 G9):** Run `agy-telegram.service` under a dedicated non-sudo service user separate from the SSH admin account.
+### Service Sandboxing Summary
+1. **`agy-telegram.service` (`Type=notify`, `WatchdogSec=120`, `KillMode=control-group`, `OOMScoreAdjust=-200`):**
+   - `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, `CapabilityBoundingSet=`, `ProtectSystem=strict`, `PrivateTmp=yes`, `UMask=0077`.
+   - `InaccessiblePaths=/home/agy/.ssh`.
+   - `ReadOnlyPaths=/home/agy/agy-server /home/agy/alpha-assistant/.agents /home/agy/alpha-assistant/GEMINI.md -/home/agy/.gemini/antigravity-cli/settings.json`.
+   - `ReadWritePaths=/home/agy/agy-server/data /home/agy/agy-server/watcher-ipc /home/agy/alpha-assistant /home/agy/.gemini/antigravity-cli`.
+2. **`agy-watcher.service` (`Type=oneshot`, driven by `agy-watcher.timer` every 5m + `agy-watcher-run.path`):**
+   - Runs with `BRIDGE_ENV_FILE=/home/agy/agy-server/watcher-ipc/watcher.env` (never sees `.env`).
+   - `InaccessiblePaths=/home/agy/.ssh -/home/agy/agy-server/.env /home/agy/agy-server/data /home/agy/alpha-assistant/memory /home/agy/alpha-assistant/inbox`.
+   - `ReadOnlyPaths=/home/agy/agy-server /home/agy/agy-server/watcher-ipc /home/agy/alpha-assistant/watchers/missions /home/agy/agy-scout-sandbox -/home/agy/.gemini/antigravity-cli/settings.json`.
+   - `ReadWritePaths=/home/agy/alpha-assistant/watchers/state /home/agy/alpha-assistant/watchers/triggers /home/agy/alpha-assistant/watchers/ledger /home/agy/.gemini/antigravity-cli` (no write access to `watchers/reports` or `watchers/missions`).
+   - `IPAddressDeny=` blocks loopback-external private ranges, RFC1918, CGNAT, link-local, multicast, ULA, NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`), and Teredo (`2001::/32`).
+3. **`agy-health.service` (`agy-health.timer` every 15m, 0 LLM, 0 untrusted external web):**
+   - Monitors disk usage, `agy-telegram.service` liveness, OAuth token freshness, and runs daily online SQLite backups; alerts directly via `TelegramClient` so outage alerting has zero circular dependency on the bridge daemon.
 
 ---
 
-## 4. Conversation Routing & Database Schema
+## 4. Conversation Routing, Channel Adapter Seam & SQLite Schema
 
 ### 4.1 Mapping Patterns
 | Usage Pattern | Telegram Identifier | Normalized Key (`bindings`) | Behavior |
 | --- | --- | --- | --- |
-| **1:1 DM** | `chat_type="private"`, `chat_id=<user_id>` | `("telegram", chat_id, thread_id=0)` | Single persistent Alpha conversation; also default target for `/watcher` alerts. |
-| **Supergroup Forum Topic** | `chat_type="supergroup"`, `message_thread_id=N` | `("telegram", chat_id, thread_id=N)` | Lazily creates an independent `agy` conversation on first message; tracks `forum_topic_created` and `forum_topic_edited` names. |
-| **Supergroup General Topic** | `message_thread_id` omitted or `1` | `("telegram", chat_id, thread_id=1)` | Outgoing Bot API calls omit `message_thread_id` when `thread_id <= 1`. |
+| **1:1 DM** | `chat_type="private"`, `chat_id=<user_id>` | `("telegram", chat_id, thread_id=0)` | Persistent Alpha conversation; default target for health alerts, deletion confirmations, and deep links. |
+| **Unbound Planning Topic** | `chat_type="supergroup"`, `message_thread_id=N` | `("telegram", chat_id, thread_id=N)`, `mission_id=NULL`, `topic_name="Plan: ..."` | Goal-first DAG scoping session (`topic plan-create`). Promotes in place via `topic bind` (`editForumTopic`) for 1 output, or spawns child Mission Topics and closes via `topic plan-close` for 2+ outputs. |
+| **Mission Forum Topic** | `chat_type="supergroup"`, `message_thread_id=N` | `("telegram", chat_id, thread_id=N)`, `mission_id=<slug>` | Dedicated conversation bound to a user-facing producer or synthesis mission; syncs `forum_topic_closed`/`reopened` with mission status. |
+| **Headless Producer** | *(none)* | *(no binding row)* | `notify.mode: "ledger_only"` runs with 0 Telegram topics and 0 Stage-2 LLM turns, feeding downstream synthesis nodes. |
 
-### 4.2 SQLite Schema (`server/db.py`, WAL mode, `0600`, `busy_timeout=5000`, `user_version=1`)
-- **`bindings`**:
-  - `id`, `channel`, `chat_id`, `thread_id`, `chat_type`, `topic_name`
-  - `agy_conversation_id` (populated on first `agy -p` turn)
-  - `workspace_dir` (defaults to `ALPHA_WORKSPACE`)
-  - `mirror_mode` (`full` | `replies_only` | `muted`, default `full`)
-  - `last_mirrored_step` (monotonic watermark against `transcript_full.jsonl` `step_index`)
-  - `active` (`1` = current binding; `0` = archived via `/reset`, preserving old transcripts on disk)
-  - Partial unique index on `(channel, chat_id, thread_id) WHERE active = 1`
+### 4.2 Thin Channel Adapter Seam (`server/channels/telegram_adapter.py`)
+- Core mission/DAG lifecycle logic operates on channel-agnostic dataclasses (`CoreDeliveryEvent`, `TopicBindResult`) and delegates Telegram-specific Forum Topic operations (`createForumTopic`, `editForumTopic`, `closeForumTopic`, `reopenForumTopic`, `deleteForumTopic`), deep-link generation, and text/Markdown-document delivery to `TelegramChannelAdapter`.
+- `watchers/ledger/`, `watchers/reports/`, `watchers/state/`, and `config.sources` remain 100% free of Telegram IDs or Telegram HTML.
+
+### 4.3 SQLite Schema (`server/db.py`, WAL mode, `0600`, `busy_timeout=5000`)
+- **`bindings`**: `id`, `channel`, `chat_id`, `thread_id`, `chat_type`, `topic_name`, `mission_id` (nullable `TEXT`), `agy_conversation_id`, `workspace_dir`, `mirror_mode` (`full` | `replies_only` | `muted`), `last_mirrored_step`, `active` (`1` active, `0` archived).
+  - Supports atomic in-place promotion via `bind_mission_to_endpoint()` and clean archiving via `archive_binding_by_endpoint()` / `archive_bindings_for_mission()`.
 - **`message_log`**: Local audit log (`direction`, `origin`, `external_message_id`, `agy_step_index`, `content_preview`, `attachments_json`).
-- **`kv_state`**: Persists `telegram_offset` (enforced strictly monotonically via `if upd_id < offset: continue` to drop duplicate batch updates) and `clean_shutdown` (`"1"` written on graceful `SIGTERM`/`SIGINT`, `"0"` while running so unclean exits trigger startup recovery). Signal handlers are registered before IPC startup and recovery so even a `SIGTERM` during boot drains cleanly (`TimeoutStopSec=45`).
-- `alpha-ssh` opens `bridge.db` in SQLite read-only URI mode (`?mode=ro`) to avoid running DDL against the live daemon database.
+- **`kv_state`**: Persists strictly monotonic `telegram_offset` and `clean_shutdown` (`"0"` while running, `"1"` on graceful exit).
+- `alpha-ssh` opens `bridge.db` strictly in SQLite read-only URI mode (`?mode=ro`) with `O_NOFOLLOW` / canonical path checks.
 
 ---
 
-## 5. Turn Lifecycle & Concurrency Flows
+## 5. Turn Lifecycle, Approvals & Security Controls
 
-### 5.1 Telegram Inbound Turn (`server/router.py`)
-1. **Authorization:** Requires non-empty `TELEGRAM_ALLOWED_USER_IDS` in live mode (fails closed even if `TELEGRAM_ALLOWED_CHAT_IDS` is set), rejects `is_bot=True` senders, and enforces optional `TELEGRAM_ALLOWED_CHAT_IDS` as an additional restriction.
-2. **Control Commands:**
-   - **Zero-LLM local commands:** `/status`, `/mirror`, `/reset`, `/id`, `/help` execute locally without invoking `agy`.
-   - **CLI-backed command:** `/compact` acquires the endpoint lock, waits for any active SSH turn, and invokes `agy -p /compact --conversation <id>` (uses LLM compaction quota).
-   - `/reset` cancels pending debounce timers for the endpoint and archives the active binding under the endpoint lock.
-3. **Debounce Coalescing:** Normal messages wait `DEBOUNCE_SECONDS` (`1.5s`) per `(channel, chat_id, thread_id)` using monotonic generation counters so superseded timers never steal or orphan newer batches.
-4. **SSH Busy Wait + Endpoint Lock:** Waits for any active SSH turn **outside** the endpoint lock (preventing deadlocks with `Stop` hook mirroring), then acquires the lock keyed by `(channel, chat_id, thread_id)` and reconciles any un-mirrored SSH/offline steps before executing.
-5. **Continuous Typing Indicator:** Sends `sendChatAction(typing)` every 4s across both the primary `agy -p` call **and** any failure-recovery turn.
-6. **Headless Execution (`server/agy_runner.py`):** Runs `agy -p "<envelope>" [--conversation <id>] --output-format json --disable-slash-commands` in `~/alpha-assistant/` with a scrubbed environment (`TELEGRAM_*` and `BRIDGE_IPC_*` stripped; `AGY_BRIDGE_ORIGIN=bridge` and non-secret `AGY_BRIDGE_BINDING_ID=<binding.id>` set so Turn-1 `PreToolUse` hooks can resolve the target chat/topic before `agy_conversation_id` is saved).
-   - Timestamps use Python stdlib `ZoneInfo(BRIDGE_TIMEZONE)` (automatic PST/PDT). Envelope header values strip brackets and newlines to prevent header spoofing.
-   - `subprocess.TimeoutExpired` is caught and returned as `AgyResult(status="TIMEOUT")` into the failure analyzer; `AGY_TIMEOUT_SECONDS=0` disables the subprocess timeout (`None`).
-7. **Delivery (`server/telegram_client.py` & `server/formatting.py`):**
-   - Registers `/status`, `/mirror`, `/compact`, `/reset`, `/id`, `/help` via `setMyCommands` on startup.
-   - Bounded retries on transient network errors, HTTP 5xx, and HTTP 429 (`retry_after`), verifying `"ok": true`.
-   - `<= 3,500` chars → converts Markdown to Telegram `parse_mode="HTML"` (`<b>`, `<i>`, `<code>`, `<pre>`, `<blockquote>`, safe `<a>` links) via `sendMessage`, with automatic plain-text fallback on HTTP `400` parse errors.
-   - `> 3,500` chars → uploads `alpha-reply-<timestamp>.md` via multipart `sendDocument` with a **2-line preview caption** + character count.
-8. **Watermark Advance:** Updates `bindings.last_mirrored_step` **only after** Telegram delivery succeeds.
+### 5.1 Telegram Inbound Turn & Commands (`server/router.py`)
+1. **Authorization:** Fails closed when `TELEGRAM_ALLOWED_USER_IDS` is empty; rejects `is_bot=True`; enforces optional `TELEGRAM_ALLOWED_CHAT_IDS` unioned with `WATCHER_FORUM_CHAT_ID`.
+2. **Zero-LLM Local Commands:**
+   - Core: `/status`, `/mirror`, `/reset`, `/id`, `/help`
+   - DAG & Watchers: `/newwatch <title>` (creates Unbound Planning Topic), `/watches`, `/watches graph`, `/watch status|report|replay|pause|resume|run|archive|delete [args]`
+   - CLI-backed: `/compact` (acquires endpoint lock and invokes `agy -p /compact --conversation <id>`).
+3. **Debounce & Concurrency:** Generation-guarded `DEBOUNCE_SECONDS` (`1.5s`) coalescing per endpoint; waits for active SSH turns **outside** the endpoint lock (preventing deadlocks with `Stop` hook mirroring); sends continuous `typing` actions every 4s.
+4. **Headless Execution (`server/agy_runner.py`):** Runs `agy -p` with scrubbed environment (`TELEGRAM_*` and `BRIDGE_IPC_*` stripped; `AGY_BRIDGE_ORIGIN=bridge` and `AGY_BRIDGE_BINDING_ID=<id>` set), `ZoneInfo(BRIDGE_TIMEZONE)` timestamps, bracket/newline header sanitization, and process-group kill (`start_new_session=True` + `os.killpg`) on timeout or shutdown.
+5. **Delivery (`server/formatting.py` & `server/telegram_client.py`):**
+   - `<= 3,500` chars → Markdown converted to sanitized Telegram HTML (`<b>`, `<i>`, `<code>`, `<pre>`, `<blockquote>`, safe `<a>` links with strict scheme allowlist) with automatic plain-text fallback on HTTP `400`.
+   - `> 3,500` chars → multipart `.md` upload via `sendDocument` with a 2-line preview caption.
 
-### 5.2 Direct SSH Session → Telegram Sync
+### 5.2 Interactive Tool Approvals & CaMeL Gates (`server/hook_approve.py`, `server/approvals.py`)
+Evaluated in strict priority order on every `PreToolUse` (`matcher: ".*"`):
+1. **0-Tool Briefing / Synthesis / Recovery Lockout (`AGY_WATCHER_BRIEFING=1`):** Evaluated **first** (before `AGY_BRIDGE_ORIGIN` and read-only allowlists). Hard-denies **100% of real tools**, permitting **only** the synthetic `finish` tool used by `agy --json-schema` structured output (and denying all tools including `finish` when `AGY_WATCHER_BRIEFING_NO_FINISH=1` for text-only Stage-2/recovery turns).
+2. **CaMeL Tainted-Subpath Hard-Deny:** Blocks read-only bypasses (`view_file`, `read_file`, `grep_search`, `list_dir`, `find_by_name`) targeting `watchers/state` (`*.pending.json`) or `watchers/ledger` (`*.jsonl`), and blocks reading paths outside the workspace without explicit Telegram approval.
+3. **Interactive Approval Flow (`POST /approve`):** Lock-free `ApprovalManager` sends an inline `[Approve]` (`ap:<nonce>`) / `[Deny]` (`dn:<nonce>`) prompt showing full tool arguments (including extra/unexpected keys and `.txt` payload uploads when long), enforces 24-hex single-use cryptographic nonces, 120s monotonic TTL, `user_id` + `chat_id` + `bindingId` verification, and **strict fail-closed `deny`** on timeout, IPC error, or shutdown.
+4. **Manual SSH Passthrough:** When `AGY_BRIDGE_ORIGIN != "bridge"` (and `AGY_WATCHER_BRIEFING != "1"`), returns `{"decision": "allow"}` so interactive SSH sessions use `agy`'s native terminal UI.
 
-```mermaid
-sequenceDiagram
-    participant User as User (SSH: alpha-ssh dm)
-    participant AGY as agy CLI (~/alpha-assistant)
-    participant Hook as hook_notify.py
-    participant Bridge as agy-telegram.service (127.0.0.1:8765)
-    participant TG as Telegram Chat/Topic
-
-    User->>AGY: Interactive prompt (scrubbed env, AGY_BRIDGE_ORIGIN unset)
-    AGY->>Hook: PreInvocation hook (stdin JSON)
-    Hook->>Bridge: POST /hook + X-Bridge-Token {event: PreInvocation, conversationId}
-    Bridge-->>Bridge: Verify active binding & mark SSH-busy
-    AGY-->>User: Streams reply in terminal & appends transcript_full.jsonl
-    AGY->>Hook: Stop hook {conversationId, transcriptPath, fullyIdle}
-    Hook->>Bridge: POST /hook + X-Bridge-Token {event: Stop, ...}
-    Bridge-->>Hook: 200 queued_mirror (returns immediately; never stalls SSH)
-    Bridge->>Bridge: If fullyIdle=true, async worker validates transcriptPath inside brain_dir
-    alt mirror_mode == "full"
-        Bridge->>TG: Silent sendMessage: "[SSH] <prompt snippet>"
-        Bridge->>TG: Silent sendMessage / .md upload: "<Alpha reply>"
-    else mirror_mode == "replies_only"
-        Bridge->>TG: Silent sendMessage / .md upload: "[SSH] <Alpha reply>"
-    else mirror_mode == "muted"
-        Bridge-->>Bridge: Advance watermark only
-    end
-    Bridge-->>Bridge: Advance last_mirrored_step per delivered turn & clear SSH-busy
-```
-
-- **Localhost IPC Security (`server/bot.py`):** Refuses non-loopback `BRIDGE_IPC_HOST`; requires `X-Bridge-Token` (constant-time `hmac.compare_digest` against `0600` `data/ipc.token`), `Content-Type: application/json` (prevents browser CORS simple-POST CSRF), body cap `<= 1 MiB`, and JSON object validation.
-- **Path Containment (`server/transcript.py`):** Rejects unsafe `conversation_id` values and validates any caller-supplied `transcriptPath` via canonical `Path.resolve().is_relative_to(brain_dir/<conv_id>/.system_generated/logs)`.
-- **`hook_notify.py`:** Loads fallback IPC host/port/token from `~/agy-server/.env` and `data/ipc.token`, ignores `AGY_BRIDGE_ORIGIN=bridge`, and always emits valid non-blocking hook JSON on stdout.
-
-### 5.3 Interactive Telegram Tool Approvals (`PreToolUse` Hook)
-
-```mermaid
-sequenceDiagram
-    participant AGY as agy -p (Headless Bridge Turn)
-    participant Hook as hook_approve.py (PreToolUse)
-    participant Bridge as agy-telegram.service (/approve + ApprovalManager)
-    participant TG as User on Telegram
-
-    AGY->>Hook: PreToolUse stdin JSON {conversationId, toolCall}
-    Note over Hook: If AGY_BRIDGE_ORIGIN != "bridge" (SSH), immediately return {"decision":"allow"}
-    Hook->>Bridge: POST /approve + X-Bridge-Token {conversationId, bindingId, toolCall}
-    Note over Bridge: Lock-free (never takes endpoint lock -> no deadlock with in-flight turn)
-    Bridge->>TG: sendMessage: command summary + [Approve] (ap:<nonce>) / [Deny] (dn:<nonce>)
-    alt User taps Approve within 120s (authorized user_id + matching chat_id, not bot)
-        TG->>Bridge: getUpdates callback_query (ap:<nonce>)
-        Bridge->>TG: answerCallbackQuery + editMessageText ("Approved via Telegram", buttons cleared)
-        Bridge-->>Hook: 200 {"decision": "auto_approve"}
-        Hook-->>AGY: stdout {"decision": "auto_approve"}
-    else User taps Deny, 120s timeout, IPC error, or SIGTERM/SIGKILL
-        Bridge->>TG: editMessageText ("Denied" / "Timed out — auto-denied", buttons cleared)
-        Bridge-->>Hook: 200 {"decision": "deny"} (or socket closes -> fail-closed)
-        Hook-->>AGY: stdout {"decision": "deny"}
-    end
-```
-
-- **Matched tools (`alpha-workspace/.agents/hooks.json`):** `matcher: ".*"` (all tools) with an explicit allowlist of vetted read-only local tools (`view_file`, `read_file`, `list_dir`, `find_by_name`, `grep_search`, `list_permissions`) inside `server/hook_approve.py`; every other tool (shell, file writes, network, tasks, schedules, MCP, and future tools) requires Telegram approval (`timeout: 130s`; approval TTL `120s`, configurable via `APPROVAL_TIMEOUT_SECONDS`).
-- **Payload transparency & security invariants:** Displays full file-write/edit content previews inline and attaches full `.txt` payloads via `sendDocument` whenever a command or write exceeds inline limits; enforces single-use 24-hex cryptographic nonces (`ap:<nonce>` / `dn:<nonce>`), monotonic deadlines, atomic timeout/callback/shutdown arbitration, loopback-only no-proxy IPC in hooks, server-side `user_id` + `is_bot=False` + `chat_id` verification, `bindingId`/`conversationId` cross-check, and **strict fail-closed `deny`** on any error, timeout, or daemon shutdown/crash.
-
-### 5.4 Two-Stage Failure Analysis & Alpha Recovery (`server/failure_analyzer.py`)
-1. **Stage 1 — Deterministic Evidence Extraction:** Inspects new `transcript_full.jsonl` steps (`tool_calls` and `status == "ERROR"`), `AgyResult.error`, and `AgyResult.stderr` via an ordered regex rule table (`permission_denied`, `auth_required`, `quota_or_rate_limit`, `timeout`, `tool_error`, `empty_response`).
-2. **Stage 2 — Guarded In-Conversation Alpha Explanation:** For recoverable categories *when a `conversation_id` already exists*, runs **one** bounded (`45s`) recovery prompt wrapping untrusted user/error text inside `<untrusted_data>` delimiters so Alpha explains the failure in the user's language (`[category | step N]`).
-3. **Deterministic Fallback:** Skips Stage 2 for `auth_required`, `quota_or_rate_limit`, or missing `conversation_id` (preventing orphan conversations), and falls back automatically to Stage 1's clean report if Stage 2 fails.
-
-### 5.5 Crash, Hang & Restart Recovery (`server/bot.py`, `server/router.py`)
-1. **Hang detection (`sd_notify`):** `systemd` supervises the service via `Type=notify`, `NotifyAccess=main`, and `WatchdogSec=120`. `bot.py` emits `READY=1` immediately after IPC startup (before any WAN calls so boot outages never trip `TimeoutStartSec`), `WATCHDOG=1` on every polling iteration (~15s), and `STOPPING=1` on shutdown via stdlib `AF_UNIX` `SOCK_DGRAM` to `$NOTIFY_SOCKET`. On `SIGTERM`, a dedicated shutdown watcher immediately fail-closes pending approvals without waiting for `getUpdates`, and Stage-2 recovery is skipped during shutdown so exit stays well under `TimeoutStopSec=45`.
-2. **Startup transcript reconciliation:** On every boot, `router.start_startup_recovery()` asynchronously scans active bindings for `step_index > last_mirrored_step`. Any finished-but-undelivered reply written before a crash (or SSH turn finished while down) is delivered automatically; Telegram-originated `[channel:` turns recover cleanly without a `[SSH]` prefix even when `/mirror muted` is active.
-3. **Unclean-exit alert:** `kv_state.clean_shutdown` is cleared to `"0"` on startup and set to `"1"` only on graceful `SIGTERM`/`SIGINT` exit. If startup observes `"0"` (e.g., after `SIGKILL`, OOM kill, or power loss), the bridge sends a silent `[System] Bridge recovered from an unexpected restart...` notice to the primary DM. Clean restarts emit no alert.
+### 5.3 SSH Mirroring, Failure Analysis & Crash Recovery
+- **SSH Sync (`hook_notify.py` → `POST /hook`):** Non-blocking `PreInvocation`/`Stop` hooks mirror SSH turns to Telegram according to `mirror_mode` (`full` | `replies_only` | `muted`), validating canonical `transcriptPath` containment inside `brain/<conv_id>/.system_generated/logs`.
+- **Two-Stage Failure Analysis (`server/failure_analyzer.py`):** Deterministic Stage-1 classification (`permission_denied`, `auth_required`, `quota_or_rate_limit`, `timeout`, `tool_error`, `empty_response`) + bounded Stage-2 recovery turn executed with `AGY_WATCHER_BRIEFING=1` (0-tool lockout) and random-nonce `<untrusted_data>` delimiters.
+- **Watchdog & Crash Recovery (`server/bot.py`):** Emits `READY=1`, periodic `WATCHDOG=1`, and `STOPPING=1` over `$NOTIFY_SOCKET`; reconciles finished-but-undelivered transcript steps on boot; alerts primary DM on unclean exit (`clean_shutdown == "0"`).
 
 ---
 
-## 6. Infrastructure, Deployment & Windows Host Guardrails
+## 6. Research & Synthesis DAG Kernel Summary
 
-### 6.1 Staging Environment (`agy-staging`)
-- **Hypervisor:** Oracle VirtualBox 7.2.22 on Windows 11 host (Lenovo Legion Y740).
-- **Guest OS:** Ubuntu 24.04.5 LTS Cloud Image (`noble-server-cloudimg-amd64.ova`) provisioned via native PowerShell `IMAPI2FS` `cidata.iso` (`scripts/build-cidata-iso.ps1` + `scripts/setup-vm.ps1`, using `$PSScriptRoot`-relative defaults).
-- **Specs:** 1 vCPU, 3072 MB RAM, NAT `127.0.0.1:2222 -> 22`, `journald` capped at `500M`, passwordless SSH key `~/.ssh/id_ed25519_agy`.
-- **Windows WHPX/NEM Guardrails:** Keep `1 vCPU` under WHPX NEM (avoids Linux 6.8 SMP boot spinlock); always take **cold** snapshots (`sudo poweroff` before snapshotting).
-
-### 6.2 Deployment & Secrets Pipeline
-- **`scripts/deploy.ps1`:** Packs repo to a local temp `.tar.gz`, uploads to a randomized archive inside user-owned `$RemoteDir` (never world-writable `/tmp`), cleans up via `trap`, normalizes CRLF → LF, syncs `alpha-workspace/` → `~/alpha-assistant/`, links `alpha-ssh`, runs `systemctl enable` + `systemctl restart`, and verifies `GET /health`.
-- **`scripts/set-bot-token.ps1` + `server/set_env.py`:** Masked WinForms dialog pipes secrets into `tempfile.mkstemp` (`0600` exclusive) atomic replacement of `~/agy-server/.env`, checking exit codes on both service restart and `/health`.
-- **Auth Persistence:** `agy` CLI persists Google OAuth refresh tokens to `~/.gemini/antigravity-cli/antigravity-oauth-token` (`0600`), surviving full server reboots unattended.
+Full schemas, trigger semantics, living-report rules, and CaMeL security proofs live in [docs/WATCHER_DESIGN.md](WATCHER_DESIGN.md). At a glance:
+- **Append-only per-node ledgers (`watchers/ledger/<id>.jsonl`):** Strictly monotonic `seq`, `trust_level` (`untrusted_external` | `trusted_user`), `event_kind` (`item` | `synthesis_summary` | `action_result`), bounded atomic compaction (`500` lines / `512 KiB`).
+- **Topological DAG execution (`server/watchers/graph.py`, `cron.py`, `runner.py`):** Kahn's topological sort enforces acyclicity and max depth `<= 3`; producers run first, followed by `synthesis` waves (`interval`, stdlib 5-field `cron`, or `on_upstream_delta` with `min_cooldown_minutes`).
+- **Independent consumer cursors & overridable replay:** Each `synthesis` node tracks `cursors[source_id]` with two-phase commit (advancing only on `delivered` | `suppressed`), configurable `bootstrap_lookback` (`0`, `N`, `"7d"`, `"30d"`, `"all"`), and on-demand `/watch replay [mission_id] <source_id|all> <all|7d|30d|N>`.
+- **Living Markdown reports (`watchers/reports/<id>.md`) & rolling history:** Bounded full-report rewrite (`<= 24 KiB`, cap `32 KiB`) via 0-tool `agy --json-schema`, closed-world URL vetting (`new_ledger_urls ∪ prior_report_urls`), default structured sections (`Current Snapshot / Shortlist`, `Open Questions`, `Ruled Out`, `Recent Changelog`), and 5-version rolling snapshots in `watchers/reports/.history/<id>/`.
+- **Upstream health propagation & signal shaping:** Synthesis turns automatically receive `[upstream_health]` (`OK` / `DEGRADED` / `STALE`), `decision_lens`, `min_new_events` batching, and multi-source corroboration rules.
 
 ---
 
-## 7. Automated Testing & Verification Strategy
+## 7. Automated Testing & Verification Matrix
 
-The bridge supports isolated full-process testing alongside a live staging daemon without touching production `.env`, `bridge.db`, port `8765`, or real Telegram chats:
-- **`TELEGRAM_API_BASE_URL` guardrail (`server/config.py`):** Defaults to `https://api.telegram.org` and strictly permits only `https://api.telegram.org` or loopback `http://127.0.0.1|localhost|[::1]` (rejects arbitrary hosts so bot tokens cannot be exfiltrated).
-- **`BRIDGE_ENV_FILE` isolation:** Allows test harnesses to supply a non-secret temp `.env` (ephemeral IPC port, temp DB, temp IPC token path) while keeping `TELEGRAM_*` / `BRIDGE_IPC_*` stripped from `agy` child processes.
+All tests run completely isolated from the live daemon (ephemeral IPC port, temp `.env` via `BRIDGE_ENV_FILE`, temp SQLite DB, loopback `TELEGRAM_API_BASE_URL` guardrail):
 
-| Tier | Command (on `agy-staging`) | Scope & Guarantees |
-| --- | --- | --- |
-| **Unit & Integration** (`tests/test_bridge.py`, 19 tests) | `python3 -m unittest discover -s tests -v` | Routing, debounce, SQLite WAL, fail-closed auth, IPC token/CSRF, transcript containment, failure recovery, approval nonces/spoofing, `sd_notify` datagrams, Markdown→HTML + `400` fallback. |
-| **Tier 1: Full-Process E2E, Stress & Chaos** (`tests/test_e2e_stress.py`, 4 suites) | Included in `unittest discover` (0 LLM quota, ~38s) | Spawns real `python3 -m server.bot` against `MockTelegramServer` + realistic `tests/fake_agy.py` (which invokes real `hook_approve.py` & `hook_notify.py`):<br>• Full lifecycle (Turn-1 `bindingId` approve, deny + recovery, `>3500`-char UTF-8 `.md` multipart upload, SSH mirror, commands, secret-leak guard)<br>• 10-topic parallel burst stress (70+ turns, RSS & FD bounds, `PRAGMA integrity_check`)<br>• Fault injection (`429` retry, `502`/socket drop, duplicate `update_id`, `0.8s` timeout, mid-approval `SIGTERM` restart)<br>• `SIGKILL` (`kill -9`) crash recovery + stranded reply delivery + `READY=1`/`WATCHDOG=1`/`STOPPING=1` verification. |
-| **Tier 2: Real `agy` Automated E2E** (`tests/test_e2e_live_agy.py`, opt-in) | `RUN_LIVE_AGY_E2E=1 python3 -m unittest tests/test_e2e_live_agy.py -v` | Runs real `bot.py` + real `agy` CLI + real `hooks.json` against local `MockTelegramServer` (auto-clicks `[Approve]` and `[Deny]`, verifies real `run_command` execution/denial and real SSH `Stop` hook mirroring; ~50s, ~4 small LLM turns). |
+| Tier | Suite & Count | Command (on `agy-staging`) | Scope & Guarantees |
+| --- | --- | --- | --- |
+| **Unit & Security (Bridge)** | `tests/test_bridge.py` (**22 tests**) | `python3 -m unittest discover -s tests -v` | Routing, debounce, SQLite WAL, fail-closed auth, IPC token/CSRF, transcript containment, failure recovery 0-tool lockout, approval nonces/extra-args/spoofing, `sd_notify`, Markdown→HTML + link sanitization, attachments, channel adapter seam, split skills. |
+| **Unit & Security (Watchers & DAG)** | `tests/test_watchers.py` (**23 tests**) | Included in `unittest discover` | IP-pinned SSRF (IPv4/IPv6/NAT64/6to4/Teredo/redirects), `http_diff` + `ignore_regex`, ledgers (`trust_level`/`event_kind`/compaction), 5-field cron, Kahn topo-sort/cycle/depth, `hook_scout_guard` fail-closed budget, `hook_approve` CaMeL ledger/state deny + `finish` carve-out, living report `.history/`, `[upstream_health]`, `decision_lens`, `min_new_events`, replay (`7d`/`30d`/`all`), dry-run, host health + SQLite backup. |
+| **Tier 1: Full-Process POSIX E2E, Stress & Chaos** | `tests/test_e2e_stress.py` (**8 suites**, `test_01`–`test_08`) | Included in `unittest discover` (~90s, 0 LLM quota) | Real `python3 -m server.bot` + `MockTelegramServer` + `fake_agy.py` + real hooks:<br>• `test_01`–`test_05`: Full lifecycle, 10-topic burst stress, fault injection (`429`/`502`/`SIGTERM`), `SIGKILL` crash recovery, multimodal attachments.<br>• `test_06`: 25-mission concurrent watcher E2E + quiet-hours flush + `NO_ALERT` + `SIGTERM` during Stage-2.<br>• `test_07`: Full v2 DAG lifecycle (Unbound Planning Topic → in-place `bind`/`editForumTopic` → 2-hop/3-hop synthesis → living report Week 1→2 evolution → `dry-run` → `/watches graph` → `/watch report` → `/watch replay` → dependent-guarded `/watch delete`).<br>• `test_08`: Multi-output Planning Topic fan-out (`plan_close`), Multi-Lens Split with `[upstream_health]` `DEGRADED` propagation, long report `.md` `sendDocument`, live DAG rewiring + targeted `7d` replay, `forum_topic_closed`/`reopened` pause/resume, `.history/` cleanup + in-topic delete DM fallback. |
+| **Tier 2: Real `agy` CLI E2E** | `tests/test_e2e_live_agy.py` (**2 suites**, opt-in) | `RUN_LIVE_AGY_E2E=1 python3 -m unittest tests.test_e2e_live_agy -v` (~68s) | Runs **real `agy` CLI** + real `hooks.json` + real split skills against `MockTelegramServer`:<br>• DM + `[Approve]` / `[Deny]` + SSH `Stop` mirroring.<br>• Real `agy --json-schema` + `AGY_WATCHER_BRIEFING=1` (`finish` only) for `/watcher/dry-run` (0 files written) and `/watcher` `synthesis_delta` (living report persisted on disk + verbatim URL + Telegram brief delivered). |
+| **Systemd Sandbox Smoke** | Live `agy-watcher.service` | `sudo systemctl start agy-watcher.service` | Verifies real kernel `ProtectSystem=strict`, `ReadWritePaths`, `InaccessiblePaths`, and `IPAddressDeny` under Ubuntu 24.04 systemd. |
+
+*(Total automated test count: **53 Tier 1 tests** + **2 opt-in Tier 2 live-`agy` tests** = **55 tests**.)*
 
 ---
 
@@ -266,50 +241,49 @@ The bridge supports isolated full-process testing alongside a live staging daemo
 
 | Path | Responsibility |
 | --- | --- |
-| `GEMINI.md` | Always-on workspace rules & Windows/VM guardrails |
+| `GEMINI.md` | Always-on repo rules & Windows/VM guardrails |
 | `.agents/skills/staging-vm/` | Antigravity skill + `vm.ps1` lifecycle CLI |
 | `alpha-workspace/GEMINI.md` | Alpha bilingual persona deployed to `~/alpha-assistant/` |
 | `alpha-workspace/.agents/hooks.json` | Antigravity `PreInvocation`, `Stop`, and `PreToolUse` hook config |
-| `server/bot.py` | Main daemon: Telegram long-poller + authenticated `127.0.0.1:8765` IPC (`/health`, `/hook`, `/approve`, `/watcher`) |
-| `server/config.py` | `.env` parser (no `os.environ` mutation), validation, `0600` IPC token helper |
-| `server/router.py` | Endpoint-locked router, generation-guarded debouncer, commands, approval & SSH sync handlers |
-| `server/approvals.py` | Lock-free, fail-closed Telegram inline-button approval manager (120s TTL, single-use nonce) |
-| `server/attachments.py` | Multimodal Telegram media extraction, sanitized `0600` inbox staging, size caps, and TTL pruning |
-| `server/db.py` | SQLite WAL store (`bindings`, `message_log`, `kv_state`, read-only URI mode) |
-| `server/agy_runner.py` | Headless `agy -p` subprocess wrapper, scrubbed env (`AGY_BRIDGE_ORIGIN`, `AGY_BRIDGE_BINDING_ID`), `ZoneInfo` timestamps |
-| `server/failure_analyzer.py` | Two-stage failure classifier + delimited Alpha recovery prompt builder |
+| `alpha-workspace/.agents/skills/plan-research-dag/` | Goal-first DAG scoping, 4 archetypes, probing, dry-run, topic binding/fan-out |
+| `alpha-workspace/.agents/skills/manage-missions/` | In-thread refinement, live rewiring, `/watch replay`, reports, archive/delete |
+| `scout-sandbox/.agents/{hooks,settings}.json` | Quarantined `web_scout` sandbox (`search_web` + `finish` only) |
+| `server/bot.py` | Main daemon: Telegram long-poller + authenticated loopback IPC (`/health`, `/hook`, `/approve`, `/watcher`, `/watcher/topic`, `/watcher/dry-run`) |
+| `server/channels/telegram_adapter.py` | Thin Telegram adapter (`CoreDeliveryEvent`, `TopicBindResult`, Forum Topic CRUD, deep links, HTML/`.md` delivery) |
+| `server/config.py` | `.env` parser, validation, `0600` `ipc.token` / `watcher.token` / `watcher.env`, loopback `post_bridge_ipc` |
+| `server/router.py` | Endpoint-locked router, debouncer, commands, approvals, SSH sync, Stage-2 / synthesis / dry-run orchestration |
+| `server/approvals.py` | Lock-free, fail-closed Telegram inline-button approval manager |
+| `server/attachments.py` | Multimodal Telegram media staging (`0600`, MIME/size checks, TTL pruning) |
+| `server/db.py` | SQLite WAL store (`bindings` w/ `mission_id`, `message_log`, `kv_state`, read-only URI mode) |
+| `server/agy_runner.py` | Headless `agy -p` subprocess wrapper (`stream-json` idle timeouts, scrubbed env, process-group kill) |
+| `server/failure_analyzer.py` | Two-stage failure classifier + 0-tool delimited Alpha recovery prompt builder |
 | `server/transcript.py` | Contained `transcript_full.jsonl` / `transcript.jsonl` streaming parser |
-| `server/telegram_client.py` | Stdlib Telegram Bot API client (retry/429, `setMyCommands`, HTML w/ fallback, inline keyboards, `.md` upload >3,500 chars) |
-| `server/formatting.py` | Stdlib Markdown → Telegram HTML converter (code blocks, inline code, headings, quotes, safe links) |
-| `server/hook_notify.py` | Non-blocking authenticated `PreInvocation`/`Stop` hook → localhost IPC forwarder |
-| `server/hook_approve.py` | Strictly fail-closed `PreToolUse` hook → `POST /approve` Telegram approval gate |
-| `server/alpha_ssh.py` | Read-only SSH helper CLI (`alpha-ssh`) with exact numeric ID matching |
+| `server/telegram_client.py` | Stdlib Telegram Bot API client (retry/429, Forum Topic methods incl. `editForumTopic`, `sendDocument`) |
+| `server/formatting.py` | Stdlib Markdown → Telegram HTML converter & safe link sanitizer |
+| `server/hook_notify.py` | Non-blocking authenticated `PreInvocation`/`Stop` hook → localhost IPC |
+| `server/hook_approve.py` | Fail-closed `PreToolUse` hook: `AGY_WATCHER_BRIEFING=1` 0-tool gate, CaMeL subpath hard-deny, Telegram `/approve` |
+| `server/hook_scout_guard.py` | Quarantined `web_scout` `PreToolUse` hook (`search_web` + `finish` only, fail-closed search budget) |
+| `server/watchers/schema.py` | v1/v2.1 mission schemas, state/report/history persistence, `O_NOFOLLOW` containment, canonical status transitions |
+| `server/watchers/ledger.py` | Append-only bounded JSONL ledger writer/reader (`seq`, `trust_level`, `event_kind`, `7d`/`30d` lookbacks) |
+| `server/watchers/graph.py` | Kahn topological sort, acyclicity & depth `<= 3` validation, dependent guard, ASCII DAG renderer |
+| `server/watchers/cron.py` | Zero-dependency stdlib 5-field cron parser/evaluator in `BRIDGE_TIMEZONE` |
+| `server/watchers/ssrf.py` | IP-pinned SSRF protection (IPv4/IPv6/NAT64/6to4/Teredo), redirect hop re-validation, wall-clock deadlines |
+| `server/watchers/collectors.py` | Stage-1 collectors (`rss`, `github_releases`, `http_diff` w/ `ignore_regex`, quarantined `web_scout`) + safe URL `probe` |
+| `server/watchers/runner.py` | Topological DAG scheduler, tier-split concurrency, `[upstream_health]`, two-phase cursor/pending commit |
+| `server/watchers/health.py` | 0-LLM host health watchdog + daily online SQLite backup (`agy-health.service`) |
+| `server/watchers/__main__.py` | Watcher CLI (`probe`, `validate-graph`, `dry-run`, `topic plan-create|bind|plan-close|create|archive|reopen|delete`) |
+| `server/alpha_ssh.py` | Read-only SSH helper CLI (`alpha-ssh`) |
 | `server/set_env.py` | Exclusive `0600` atomic `.env` updater |
-| `scripts/deploy.ps1` | Binary-safe Windows → Linux deployment script with `/health` verification |
-| `scripts/setup-vm.ps1` & `build-cidata-iso.ps1` | Reproducible VirtualBox + `cloud-init` provisioning |
+| `scripts/deploy.ps1` | Binary-safe Windows → Linux deployment script with `/health` & unit verification |
+| `scripts/setup-vm.ps1` & `build-cidata-iso.ps1` | Reproducible VirtualBox + `cloud-init` provisioning (WHPX 1-vCPU safe) |
 | `scripts/set-bot-token.ps1` | Masked Windows GUI secret injector |
-| `systemd/agy-telegram.service` | Hardened `systemd` unit (`Type=notify`, `WatchdogSec=120`, `KillMode=control-group`) |
-| `tests/test_bridge.py` | Unit & integration test suite (19 tests) |
-| `tests/mock_telegram.py` & `tests/fake_agy.py` | Local mock Telegram Bot API (with fault injection & auto-click) + realistic stub `agy` CLI |
-| `tests/test_e2e_stress.py` | Tier 1 full-process E2E, 10-topic stress, chaos (`429`/`502`/`SIGTERM`/`SIGKILL`) suite |
-| `tests/test_e2e_live_agy.py` | Tier 2 opt-in (`RUN_LIVE_AGY_E2E=1`) automated E2E against real `agy` CLI & real hooks |
+| `systemd/agy-*.{service,timer,path}` | Hardened systemd units (`agy-telegram`, `agy-watcher`, `agy-health`) |
+| `tests/test_*.py` | 53 Tier 1 tests + 2 Tier 2 live-`agy` CLI E2E suites |
 
 ---
 
-## 9. Security Contracts & Planned Next Milestones
+## 9. Remaining / Future Milestones
 
-1. **Headless Tool Permissions & Timezone (immediate):**
-   - Set VM timezone to `America/Los_Angeles` and configure `~/.gemini/antigravity-cli/settings.json` with least-privilege allowlists (or `always-proceed` **only** in tandem with the `systemd` isolation above + `PreToolUse` approval gates below — never relying on command denylists alone).
-2. **Interactive Telegram Approvals (`PreToolUse` Hook — Implemented in v1.2):**
-   - Separate strictly fail-closed `server/hook_approve.py` + lock-free `server/approvals.py` (`POST /approve` with `X-Bridge-Token`).
-   - Passes `AGY_BRIDGE_BINDING_ID` into headless `agy -p` turns so Turn-1 tool calls resolve the target Telegram chat/topic before `agy_conversation_id` is saved.
-   - Enables `callback_query` in `allowed_updates`, authenticates `callback_query.from.id` + `chat_id` server-side, binds each button to a single-use 24-hex nonce + tool/args SHA-256 digest + 120s TTL, and fails closed to `deny` on timeout, IPC error, or daemon shutdown. Manual SSH sessions (`AGY_BRIDGE_ORIGIN` unset) pass through via `allow`.
-3. **Multimodal Telegram Inputs (Implemented in v1.4):**
-   - Incoming photos (highest-resolution variant), documents, voice notes, audio, videos, stickers, and locations are extracted after allowlist authorization (`server/attachments.py`) and coalesced across albums via the existing debouncer.
-   - Worker threads download files via Bot API `getFile` + streaming size-capped `download_file` (`MAX_ATTACHMENT_BYTES`, default 15 MiB; rejects traversal/unsafe `file_path` and redacts bot tokens from errors), stage atomically with `O_CREAT|O_EXCL|O_NOFOLLOW` (`0600`) inside `~/alpha-assistant/inbox/<conv_id>/` with sanitized filenames and canonical `is_relative_to` confinement, pass paths in `[attachments: ...]`, and prune expired files automatically (`INBOX_RETENTION_DAYS`, default 7 days).
-4. **Memory, Retention & Watchers:**
-   - Populate `~/alpha-assistant/memory/{USER.md,MEMORY.md}`, add a daily OAuth/quota watchdog calling `POST /watcher` with `X-Bridge-Token`, and schedule SQLite backups + retention pruning for archived transcripts and `message_log`.
-5. **Gmail Adapter (Channel Trust Tiers):**
-   - Because inbound emails contain untrusted third-party content, untrusted channels **must** run in a separate read-only/restricted tool profile (no shell, no workspace writes, no outbound email send without explicit `PreToolUse` Telegram approval) before connecting `gmail_adapter`.
-6. **Hardware Cutover (HP Elite 600 G9 Mini PC):**
-   - Provision Ubuntu 24.04 via Intel vPro/AMT IDER or `CIDATA` USB; separate admin sudo user from bridge service user; enable host firewall (`ufw` allowing SSH only from LAN/VPN); enable TLS or disable Intel AMT post-provisioning; document full-disk encryption and Telegram/OAuth secret rotation; deploy via `.\scripts\deploy.ps1 -TargetHost hp-agy`.
+1. **Mantis Wave 3 (Low-Risk Ops & Script Hardening):** Minor defense-in-depth hardening in PowerShell deployment helpers and operational runbooks.
+2. **Additional UI / Input Adapters:** Leverage the channel-agnostic ledger and `CoreDeliveryEvent` seam to plug in a **Web UI** (report viewer + DAG visualizer), **Voice Notes**, **Meeting Transcripts**, or a restricted-profile **Gmail Adapter** (running strictly in a read-only/tainted profile).
+3. **Hardware Cutover (HP Elite 600 G9 Mini PC):** Provision Ubuntu 24.04 via Intel vPro/AMT IDER or `CIDATA` USB; separate admin sudo user from bridge service user; enable `ufw` allowing SSH only from LAN/VPN; disable or TLS-protect AMT post-provisioning; deploy via `.\scripts\deploy.ps1 -TargetHost hp-agy`.
