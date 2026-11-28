@@ -863,7 +863,8 @@ class BridgeTestCase(unittest.TestCase):
             str(self.workspace / "watchers" / "missions" / "demo.json"),
             str(self.workspace / "watchers" / "reports" / "demo.md"),
             str(self.workspace / "inbox" / "conv-1" / "photo.jpg"),
-            str(self.workspace / ".agents" / "skills" / "watch-missions" / "SKILL.md"),
+            str(self.workspace / ".agents" / "skills" / "plan-research-dag" / "SKILL.md"),
+            str(self.workspace / ".agents" / "skills" / "manage-missions" / "SKILL.md"),
             "memory/notes.md",
         ):
             ro_ok = json.dumps({"conversationId": "conv-1", "toolCall": {"name": "view_file", "args": {"AbsolutePath": ok_path}}})

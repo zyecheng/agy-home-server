@@ -5,18 +5,18 @@
 > [!NOTE]
 > **Personal Hobby Project:** This repository is a personal hobby project built specifically for the author's own home-server setup, workflow, and bilingual assistant persona (**Alpha**). It is shared publicly as-is under the [BSD-3-Clause license](LICENSE) for reference and inspiration rather than as a turnkey general-purpose product. Expect opinionated paths, Windows-host staging scripts, and hardware assumptions tailored to the author's environment.
 
-Staging (VirtualBox Ubuntu 24.04 LTS) and deployment scaffolding for a 24/7 personal home AI server powered by the **Antigravity CLI (`agy`)**, with a zero-dependency Python 3.12 stdlib + SQLite (WAL) Telegram bridge and hardened `systemd` services.
+Staging (VirtualBox Ubuntu 24.04 LTS) and deployment scaffolding for a **24/7 personal incremental research & synthesis DAG kernel** powered by the **Antigravity CLI (`agy`)**, built on zero-dependency Python 3.12 stdlib + SQLite (WAL) and hardened `systemd` services, with **Telegram** (`server/channels/telegram_adapter.py`) and **SSH** (`alpha-ssh`) as its first pluggable UI adapters.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full architecture diagrams, threat boundaries, and lifecycle details.
 
 ## Highlights
 
-- **Telegram DM & Forum Topic Routing:** Maps a 1:1 DM to a persistent `agy` conversation and each Supergroup Forum Topic to its own isolated conversation in SQLite (WAL).
-- **Interactive `PreToolUse` Approvals:** Gates non-read-only tools via fail-closed Telegram `[Approve]` / `[Deny]` inline buttons (single-use cryptographic nonces, 120s TTL, full payload attachments when truncated).
-- **SSH ↔ Telegram Sync:** Mirrors interactive SSH `agy` sessions (`alpha-ssh`) silently to Telegram via `PreInvocation` and `Stop` hooks (`full` | `replies_only` | `muted`).
-- **Mobile-Friendly Rendering:** Converts Markdown replies (`<= 3,500` chars) to Telegram HTML with automatic plain-text fallback, uploads longer replies as `.md` files with a 2-line preview, and registers native `/` slash commands on startup.
-- **24/7 Resilience & Hardening:** `systemd` `Type=notify` watchdog (`WatchdogSec=120`), startup transcript reconciliation and unclean-restart alerts, scrubbed child environments, authenticated loopback IPC (`X-Bridge-Token`), and `ProtectSystem=strict` / `NoNewPrivileges=yes` isolation.
-- **Automated Testing:** Unit tests plus Tier 1 full-process E2E / 10-topic stress / chaos (`429`/`502`/`SIGTERM`/`SIGKILL`) and opt-in Tier 2 real-`agy` automated E2E suites.
+- **Incremental Research & Synthesis DAG Kernel:** Combines deterministic Tier-A producers (`rss`, `github_releases`, `http_diff`) and quarantined open-web scouts (`web_scout`) writing to bounded append-only ledgers (`watchers/ledger/<id>.jsonl`) with downstream multi-source `synthesis` nodes (`interval`, 5-field `cron`, or `on_upstream_delta` triggers), independent cursors, overridable history replay (`/watch replay`), and incrementally updated living Markdown reports (`watchers/reports/<id>.md`).
+- **End-to-End Multi-Hop CaMeL Isolation:** Quarantined Stage-1 scouts (`hook_scout_guard.py`), hard-denied raw cache/ledger reads in `hook_approve.py`, strictly 0-tool Stage-2 & synthesis turns (`AGY_WATCHER_BRIEFING=1`), and closed-world host URL sanitization across both push briefs and living reports.
+- **Unbound Planning Topics & Thin UI Adapter Seam:** Goal-first DAG scoping starts in an unbound `Plan: <title>` topic (`mission_id = NULL`) with 1-shot `dry-run` previews, then either binds/renames in place (`editForumTopic`) or fans out child Mission Topics while silent `ledger_only` producers run headless with zero topic clutter.
+- **Telegram DM, Forum Topics & Interactive `PreToolUse` Approvals:** Maps DM and Forum Topics to isolated SQLite (WAL) `agy` conversations, gates non-read-only tools via fail-closed Telegram `[Approve]` / `[Deny]` inline buttons (single-use cryptographic nonces, 120s TTL), and supports `/watches graph`, `/watch report`, `/watch replay`, and dependent-guarded `/watch delete`.
+- **SSH ↔ Telegram Sync & Mobile-Friendly Rendering:** Mirrors interactive SSH sessions (`alpha-ssh`) silently via `PreInvocation`/`Stop` hooks (`full` | `replies_only` | `muted`), converts Markdown replies (`<= 3,500` chars) to Telegram HTML with plain-text fallback, and uploads longer replies/reports as `.md` files.
+- **24/7 Resilience & Automated Testing:** `systemd` `Type=notify` watchdog (`WatchdogSec=120`), startup transcript reconciliation, SSRF + IPv6 6to4/Teredo + wall-clock timeout guards, authenticated loopback IPC, and 50+ automated unit + full-process Linux E2E / stress / chaos / multi-hop DAG tests.
 
 ## Quick Commands (Windows PowerShell)
 

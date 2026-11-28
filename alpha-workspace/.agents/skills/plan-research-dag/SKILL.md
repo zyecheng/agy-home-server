@@ -1,0 +1,52 @@
+---
+name: plan-research-dag
+description: Scope and launch new long-term watch missions, silent ledger_only producers, and multi-source synthesis DAGs with living reports via Unbound Planning Topics and dry-run previews.
+---
+
+<!-- Copyright (c) 2026 zyecheng | SPDX-License-Identifier: BSD-3-Clause -->
+
+# Plan Research & Synthesis DAG Skill
+
+**Authoritative paths & CaMeL rules:**
+- Mission specs live at `watchers/missions/<id>.json` (under `~/alpha-assistant/`). Inspect them directly with `list_dir`/`view_file`; do **NOT** scan `/home/agy/agy-server/`.
+- **CaMeL hygiene:** NEVER run `curl`, `wget`, or raw HTTP fetches against external sites, and NEVER read `watchers/ledger/` or `watchers/state/*.pending.json`. Always probe candidate URLs with `PYTHONPATH=/home/agy/agy-server python3 -m server.watchers probe "<url>"`.
+
+## 1. 1:1 DM Handoff (Unbound Planning Topic)
+When the user asks in **1:1 DM** to start monitoring, researching, or synthesizing something new:
+- Run **ONLY** `plan-create` and stop:
+  ```bash
+  PYTHONPATH=/home/agy/agy-server python3 -m server.watchers topic plan-create \
+    --title "<concise goal title>" \
+    --request "<user's original goal>" \
+    --questions "<2-3 high-leverage clarifying questions if ambiguous, else empty>"
+  ```
+- Share the returned `deep_link` and invite the user to continue inside that `Plan: ...` topic. Do **NOT** probe URLs, edit mission files, or activate from DM (unless `deep_link` is empty because `WATCHER_FORUM_CHAT_ID` is unset).
+
+## 2. Goal-First DAG Blueprint (Inside `[planning_topic: chat_id=... | thread_id=...]`)
+1. **Reuse first:** Inspect existing `watchers/missions/` to reuse active producers whenever they already cover part of the goal.
+2. **Lightest Tier-A collector:** For any new source, find the official GitHub repo, RSS/Atom feed, or direct URL via `search_web`, then run `probe "<url>"` (`github_releases` → `rss` → `http_diff` → `web_scout` only if JS-rendered/blocked/open-web).
+3. **Propose a compact ASCII DAG blueprint** matching one of 4 archetypes:
+   - **Weekly Radar:** `N` silent `ledger_only` producers → 1 `cron`/`interval` `synthesis` digest.
+   - **Living Dossier:** producers/scouts → 1 `synthesis` with `config.report.enabled: true` (`watchers/reports/<id>.md`).
+   - **Multi-Lens Split:** 1 shared `ledger_only` producer → 2+ `synthesis` missions with distinct goals/topics.
+   - **Signal → Personal Impact:** release/policy feeds → `on_upstream_delta` synthesis evaluated against user constraints.
+   *(Silent producers set `notify.mode: "ledger_only"`, `notify.target: null` — they need NO Telegram Topic.)*
+4. **Optional 1-shot dry-run preview:** For a `synthesis` mission over existing ledgers, write the `scoping` spec and preview before activating (0 cursor/report mutations):
+   ```bash
+   PYTHONPATH=/home/agy/agy-server python3 -m server.watchers dry-run <synth_id> --thread-id <tid>
+   ```
+
+## 3. Activate & Bind
+After user confirmation:
+1. Write/update all silent `ledger_only` producers (`status: "active"`) and user-facing mission JSONs (`status: "active"`), then validate the whole graph:
+   ```bash
+   PYTHONPATH=/home/agy/agy-server python3 -m server.watchers validate-graph
+   ```
+2. **1 user-facing mission (+ 0..N silent producers):** Bind *this* Planning Topic in place (renames to `Watch: ...`):
+   ```bash
+   PYTHONPATH=/home/agy/agy-server python3 -m server.watchers topic bind --id <mission_id> --thread-id <tid>
+   ```
+3. **2+ user-facing missions:** Create a child topic for each via `topic create --title ... --kind synthesis` (then update its JSON spec & `validate-graph`), and close this Planning Topic with the child deep links:
+   ```bash
+   PYTHONPATH=/home/agy/agy-server python3 -m server.watchers topic plan-close --thread-id <tid> --summary "<links>"
+   ```

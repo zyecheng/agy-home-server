@@ -18,7 +18,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "tar pack failed" }
 
     Write-Host "Uploading and extracting to ${TargetHost}:${RemoteDir}..."
-    ssh $TargetHost "mkdir -p $RemoteDir $RemoteDir/data $RemoteDir/data/backups $RemoteDir/watcher-ipc ~/alpha-assistant/.agents/skills/watch-missions ~/alpha-assistant/memory ~/alpha-assistant/inbox ~/alpha-assistant/watchers/missions ~/alpha-assistant/watchers/state ~/alpha-assistant/watchers/triggers ~/alpha-assistant/watchers/ledger ~/alpha-assistant/watchers/reports ~/agy-scout-sandbox/.agents ~/.local/bin && chmod 700 $RemoteDir/data $RemoteDir/data/backups $RemoteDir/watcher-ipc ~/alpha-assistant/watchers/state ~/alpha-assistant/watchers/triggers ~/alpha-assistant/watchers/ledger"
+    ssh $TargetHost "mkdir -p $RemoteDir $RemoteDir/data $RemoteDir/data/backups $RemoteDir/watcher-ipc ~/alpha-assistant/.agents/skills/plan-research-dag ~/alpha-assistant/.agents/skills/manage-missions ~/alpha-assistant/memory ~/alpha-assistant/inbox ~/alpha-assistant/watchers/missions ~/alpha-assistant/watchers/state ~/alpha-assistant/watchers/triggers ~/alpha-assistant/watchers/ledger ~/alpha-assistant/watchers/reports ~/agy-scout-sandbox/.agents ~/.local/bin && chmod 700 $RemoteDir/data $RemoteDir/data/backups $RemoteDir/watcher-ipc ~/alpha-assistant/watchers/state ~/alpha-assistant/watchers/triggers ~/alpha-assistant/watchers/ledger"
     if ($LASTEXITCODE -ne 0) { throw "SSH mkdir failed" }
 
     scp -q $TmpTar "${TargetHost}:${RemoteArchive}"
@@ -36,7 +36,9 @@ find "`$REMOTE_DIR/server" "`$REMOTE_DIR/systemd" "`$REMOTE_DIR/alpha-workspace"
 chmod +x "`$REMOTE_DIR/server/bot.py" "`$REMOTE_DIR/server/hook_notify.py" "`$REMOTE_DIR/server/hook_approve.py" "`$REMOTE_DIR/server/hook_scout_guard.py" "`$REMOTE_DIR/server/alpha_ssh.py" "`$REMOTE_DIR/server/set_env.py" "`$REMOTE_DIR/tests/fake_agy.py"
 cp "`$REMOTE_DIR/alpha-workspace/GEMINI.md" ~/alpha-assistant/GEMINI.md
 cp "`$REMOTE_DIR/alpha-workspace/.agents/hooks.json" ~/alpha-assistant/.agents/hooks.json
-cp "`$REMOTE_DIR/alpha-workspace/.agents/skills/watch-missions/SKILL.md" ~/alpha-assistant/.agents/skills/watch-missions/SKILL.md
+rm -rf ~/alpha-assistant/.agents/skills/watch-missions
+cp "`$REMOTE_DIR/alpha-workspace/.agents/skills/plan-research-dag/SKILL.md" ~/alpha-assistant/.agents/skills/plan-research-dag/SKILL.md
+cp "`$REMOTE_DIR/alpha-workspace/.agents/skills/manage-missions/SKILL.md" ~/alpha-assistant/.agents/skills/manage-missions/SKILL.md
 cp "`$REMOTE_DIR/scout-sandbox/.agents/hooks.json" ~/agy-scout-sandbox/.agents/hooks.json
 cp "`$REMOTE_DIR/scout-sandbox/.agents/settings.json" ~/agy-scout-sandbox/.agents/settings.json
 ln -sf "`$REMOTE_DIR/server/alpha_ssh.py" ~/.local/bin/alpha-ssh
