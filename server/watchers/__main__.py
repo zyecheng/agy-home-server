@@ -62,6 +62,12 @@ def main(argv: list[str] | None = None) -> int:
     r_p = topic_sub.add_parser("reopen", help="Reopen an archived/paused mission and its Forum Topic")
     r_p.add_argument("--id", required=True)
 
+    d_p = topic_sub.add_parser(
+        "delete",
+        help="Permanently delete a mission, its runtime state, and its Telegram Forum Topic",
+    )
+    d_p.add_argument("--id", required=True)
+
     run_p = sub.add_parser("run", help="Execute watcher runner tick")
     run_p.add_argument("--mission", default="")
     run_p.add_argument("--force", action="store_true")

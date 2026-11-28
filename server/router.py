@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import platform
 import re
 import secrets
@@ -20,6 +21,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+try:
+    import fcntl
+except ImportError:  # Windows unit tests
+    fcntl = None  # type: ignore[assignment]
 
 from .agy_runner import AgyResult, AgyRunner, format_channel_envelope
 from .approvals import ApprovalManager
@@ -58,7 +64,11 @@ from .watchers.schema import (
     load_safe_state,
     mission_path,
     parse_iso_timestamp,
+    pending_path,
     slugify_title,
+    state_lock_path,
+    state_path,
+    trigger_path,
     validate_mission,
     validate_mission_id,
     write_trigger_file,
@@ -815,12 +825,25 @@ class BridgeRouter:
                 reply_text = result.response
                 delivery_origin = origin
 
-            # Deliver BEFORE advancing watermark so transient delivery failures are not silently lost
-            self.telegram.send_text_or_markdown_file(
-                binding.chat_id,
-                reply_text,
-                thread_id=binding.thread_id,
-            )
+            # Deliver BEFORE advancing watermark so transient delivery failures are not silently lost.
+            # If a Mission Topic was permanently deleted mid-turn (e.g., Alpha ran `topic delete`),
+            # route the closing confirmation cleanly to primary DM instead of failing on the gone topic.
+            target_chat_id = binding.chat_id
+            target_thread_id = binding.thread_id
+            if binding.mission_id and self.store.get_binding_by_id(binding.id) is None:
+                primary = self.store.get_primary_dm_binding("telegram")
+                if primary is not None:
+                    target_chat_id = primary.chat_id
+                    target_thread_id = primary.thread_id
+                else:
+                    target_chat_id = ""
+
+            if target_chat_id:
+                self.telegram.send_text_or_markdown_file(
+                    target_chat_id,
+                    reply_text,
+                    thread_id=target_thread_id,
+                )
             self._advance_watermark(binding.id, final_conv_id)
             self.store.log_message(
                 binding.id,
@@ -1093,6 +1116,118 @@ class BridgeRouter:
 
         return True, f"Mission '{mid}' is now {new_status}."
 
+    @staticmethod
+    def _safe_unlink(path: Path, base_dir: Path) -> None:
+        """Unlink a direct non-symlink child inside base_dir without traversing symlinks."""
+        if not base_dir.exists() or base_dir.is_symlink() or not path.exists() or path.is_symlink():
+            return
+        if path.parent.resolve() != base_dir.resolve():
+            return
+        if not path.resolve().is_relative_to(base_dir.resolve()):
+            return
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            log.warning("Could not unlink %s: %s", path.name, exc)
+
+    def _delete_mission(self, mission_id: str) -> tuple[bool, str, tuple[str, int] | None]:
+        """Permanently delete mission spec, runtime state, trigger, SQLite binding, and Forum Topic."""
+        try:
+            mid = validate_mission_id(mission_id)
+        except MissionValidationError as exc:
+            return False, str(exc), None
+
+        deleted_topic: tuple[str, int] | None = None
+        title = mid
+
+        with self._get_mission_lock(mid):
+            try:
+                mission = load_mission(self.config.watcher_missions_dir, mid)
+            except MissionValidationError as exc:
+                return False, str(exc), None
+            if mission is None:
+                return False, f"Mission '{mid}' not found.", None
+
+            title = str(mission.get("title") or mid)
+            target = (mission.get("notify") or {}).get("target")
+
+            # Refuse hard-delete while agy-watcher.service actively holds state/<id>.lock
+            lpath = state_lock_path(self.config.watcher_state_dir, mid)
+            lock_fd: int | None = None
+            if (
+                fcntl is not None
+                and lpath.exists()
+                and not lpath.is_symlink()
+                and not self.config.watcher_state_dir.is_symlink()
+            ):
+                try:
+                    lock_fd = os.open(
+                        str(lpath),
+                        os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                        0o600,
+                    )
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    if lock_fd is not None:
+                        os.close(lock_fd)
+                    return (
+                        False,
+                        f"Mission '{mid}' is currently running; please try deleting again in a moment.",
+                        None,
+                    )
+                except OSError:
+                    if lock_fd is not None:
+                        os.close(lock_fd)
+                        lock_fd = None
+
+            try:
+                # Unlink mission spec FIRST so future watcher ticks immediately ignore it
+                self._safe_unlink(
+                    mission_path(self.config.watcher_missions_dir, mid),
+                    self.config.watcher_missions_dir,
+                )
+                self._safe_unlink(
+                    trigger_path(self.config.watcher_triggers_dir, mid),
+                    self.config.watcher_triggers_dir,
+                )
+                self._safe_unlink(
+                    state_path(self.config.watcher_state_dir, mid),
+                    self.config.watcher_state_dir,
+                )
+                self._safe_unlink(
+                    pending_path(self.config.watcher_state_dir, mid),
+                    self.config.watcher_state_dir,
+                )
+            finally:
+                if lock_fd is not None:
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    os.close(lock_fd)
+            self._safe_unlink(lpath, self.config.watcher_state_dir)
+
+        self.store.archive_bindings_for_mission(mid)
+
+        if isinstance(target, dict) and self.config.watcher_forum_chat_id is not None:
+            try:
+                t_chat = int(str(target.get("chat_id") or "").strip())
+                t_thread = int(target.get("thread_id") or 0)
+            except (TypeError, ValueError):
+                t_chat, t_thread = 0, 0
+            if t_chat == self.config.watcher_forum_chat_id and t_thread > 1:
+                deleted_topic = (str(t_chat), t_thread)
+                try:
+                    self.telegram.delete_forum_topic(t_chat, t_thread)
+                except Exception as exc:
+                    log.warning("delete_forum_topic failed for %s: %s", mid, exc)
+
+        return (
+            True,
+            f"Permanently deleted mission '{title}' (`{mid}`) and removed its state/topic.",
+            deleted_topic,
+        )
+
     def _format_mission_list(self) -> str:
         missions = list_missions(self.config.watcher_missions_dir)
         if not missions:
@@ -1233,7 +1368,7 @@ class BridgeRouter:
                 "/status — host & conversation status\n"
                 "/watches — list all proactive watch missions\n"
                 "/newwatch <title> — create a dedicated Mission Topic\n"
-                "/watch status|pause|resume|run|archive [id] — manage a watch mission\n"
+                "/watch status|pause|resume|run|archive|delete [id] — manage a watch mission\n"
                 "/mirror [full|replies_only|muted] — set SSH mirror mode for this thread\n"
                 "/compact — compact this conversation's context\n"
                 "/reset — archive this mapping and start a fresh conversation\n"
@@ -1293,6 +1428,23 @@ class BridgeRouter:
                 _ok, reply = self._set_mission_status(
                     target_id, "archived", close_topic=True
                 )
+            elif sub == "delete":
+                ok_del, reply, deleted_topic = self._delete_mission(target_id)
+                if (
+                    ok_del
+                    and deleted_topic is not None
+                    and str(msg.chat_id) == deleted_topic[0]
+                    and int(msg.thread_id) == deleted_topic[1]
+                ):
+                    primary = self.store.get_primary_dm_binding("telegram")
+                    if primary is not None:
+                        self.telegram.send_message(
+                            primary.chat_id,
+                            f"[Watch Deleted] {reply}",
+                            thread_id=primary.thread_id,
+                            disable_web_page_preview=True,
+                        )
+                    return
             elif sub == "run":
                 try:
                     m = load_mission(
@@ -1308,7 +1460,7 @@ class BridgeRouter:
                 except MissionValidationError as exc:
                     reply = f"Cannot run '{target_id}': {exc}"
             else:
-                reply = "Unknown /watch subcommand. Use: status | pause | resume | run | archive | new"
+                reply = "Unknown /watch subcommand. Use: status | pause | resume | run | archive | delete | new"
 
             self.telegram.send_message(
                 msg.chat_id, reply, thread_id=msg.thread_id, disable_web_page_preview=True
@@ -1715,6 +1867,10 @@ class BridgeRouter:
             ok, msg = self._set_mission_status(
                 mid, "active", require_runnable=True, reopen_topic=True
             )
+            return {"ok": ok, "message": msg} if ok else {"ok": False, "error": msg}
+        if action == "delete":
+            mid = str(payload.get("mission_id") or "")
+            ok, msg, _deleted_topic = self._delete_mission(mid)
             return {"ok": ok, "message": msg} if ok else {"ok": False, "error": msg}
         return {"ok": False, "error": f"unknown_action:{action}"}
 

@@ -51,7 +51,9 @@ from server.watchers.schema import (
     pending_path,
     safe_read_json,
     slugify_title,
+    state_lock_path,
     state_path,
+    trigger_path,
     validate_mission,
     write_trigger_file,
 )
@@ -1585,6 +1587,184 @@ class HealthAndRunnerLifecycleTests(unittest.TestCase):
                 self.assertEqual(reloaded["known_entities"][-1]["key"], "yelp-dup")
                 self.assertEqual(reloaded["known_entities"][-1]["outcome"], "suppressed")
                 store.close()
+        finally:
+            tg.close()
+
+    def test_watch_delete_command_ipc_cleanup_busy_lock_and_dm_fallback(self) -> None:
+        tg = MockTelegramServer()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                cfg = self._make_config(
+                    root,
+                    token=tg.expected_token,
+                    api_base_url=tg.base_url,
+                    allowed_chat_ids=frozenset({111}),
+                    watcher_forum_chat_id=-100888,
+                    ipc_port=0,
+                )
+                ipc_tok = ensure_ipc_token(cfg.ipc_token_path)
+                w_tok = ensure_ipc_token(cfg.watcher_token_path)
+
+                store = BridgeStore(cfg.db_path)
+                store.get_or_create_binding("telegram", "111", 0, "private", str(cfg.alpha_workspace))
+                router = BridgeRouter(
+                    cfg,
+                    store,
+                    AgyRunner(cfg),
+                    TelegramClient(tg.expected_token, api_base_url=tg.base_url),
+                )
+                srv = start_ipc_server(cfg, router, ipc_tok, watcher_token=w_tok)
+                port = srv.server_address[1]
+                try:
+                    # 1. Create mission #1 and test IPC `topic delete` (watcher.token rejected, ipc.token succeeds)
+                    c_cr, b_cr = post_bridge_ipc(
+                        "127.0.0.1",
+                        port,
+                        cfg.ipc_token_path,
+                        "/watcher/topic",
+                        {"action": "create", "title": "Delete Me Via IPC"},
+                    )
+                    self.assertEqual(c_cr, 200, b_cr)
+                    mid1 = b_cr["mission_id"]
+                    tid1 = b_cr["thread_id"]
+                    # Plant state, pending, trigger, and lock files
+                    atomic_write_json(state_path(cfg.watcher_state_dir, mid1), cfg.watcher_state_dir, {"last_run_at": 1.0})
+                    atomic_write_json(pending_path(cfg.watcher_state_dir, mid1), cfg.watcher_state_dir, {"items": []})
+                    write_trigger_file(cfg.watcher_triggers_dir, mid1)
+                    lpath1 = state_lock_path(cfg.watcher_state_dir, mid1)
+                    lpath1.write_text("", encoding="utf-8")
+
+                    # watcher.token MUST be rejected (401)
+                    c_unauth, _ = post_bridge_ipc(
+                        "127.0.0.1",
+                        port,
+                        cfg.watcher_token_path,
+                        "/watcher/topic",
+                        {"action": "delete", "mission_id": mid1},
+                    )
+                    self.assertEqual(c_unauth, 401)
+
+                    # On POSIX, holding flock on state/<id>.lock MUST block deletion cleanly
+                    if os.name != "nt":
+                        import fcntl
+
+                        fd_busy = os.open(str(lpath1), os.O_RDWR)
+                        try:
+                            fcntl.flock(fd_busy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            c_busy, b_busy = post_bridge_ipc(
+                                "127.0.0.1",
+                                port,
+                                cfg.ipc_token_path,
+                                "/watcher/topic",
+                                {"action": "delete", "mission_id": mid1},
+                            )
+                            self.assertEqual(c_busy, 400)
+                            self.assertIn("currently running", b_busy.get("error", ""))
+                            self.assertTrue(mission_path(cfg.watcher_missions_dir, mid1).exists())
+                        finally:
+                            fcntl.flock(fd_busy, fcntl.LOCK_UN)
+                            os.close(fd_busy)
+
+                    # Now IPC delete succeeds: removes all files, archives binding, calls deleteForumTopic
+                    c_del, b_del = post_bridge_ipc(
+                        "127.0.0.1",
+                        port,
+                        cfg.ipc_token_path,
+                        "/watcher/topic",
+                        {"action": "delete", "mission_id": mid1},
+                    )
+                    self.assertEqual(c_del, 200, b_del)
+                    self.assertTrue(b_del["ok"])
+                    self.assertFalse(mission_path(cfg.watcher_missions_dir, mid1).exists())
+                    self.assertFalse(state_path(cfg.watcher_state_dir, mid1).exists())
+                    self.assertFalse(pending_path(cfg.watcher_state_dir, mid1).exists())
+                    self.assertFalse(trigger_path(cfg.watcher_triggers_dir, mid1).exists())
+                    self.assertFalse(lpath1.exists())
+                    self.assertIsNone(store.get_active_binding("telegram", "-100888", tid1))
+                    self.assertTrue(
+                        any(
+                            d.get("chat_id") == -100888 and d.get("message_thread_id") == tid1
+                            for d in tg.deleted_topics
+                        )
+                    )
+
+                    # 2. `/watch delete` invoked from INSIDE the topic routes confirmation to primary DM
+                    c_cr2, b_cr2 = post_bridge_ipc(
+                        "127.0.0.1",
+                        port,
+                        cfg.ipc_token_path,
+                        "/watcher/topic",
+                        {"action": "create", "title": "Delete Inside Topic"},
+                    )
+                    self.assertEqual(c_cr2, 200, b_cr2)
+                    mid2 = b_cr2["mission_id"]
+                    tid2 = b_cr2["thread_id"]
+                    before_msgs = len(tg.sent_messages)
+
+                    router._handle_command(
+                        InboundMessage(
+                            channel="telegram",
+                            chat_id="-100888",
+                            thread_id=tid2,
+                            chat_type="supergroup",
+                            user_id=111,
+                            sender_name="u",
+                            message_id="99",
+                            text="/watch delete",
+                        )
+                    )
+                    self.assertFalse(mission_path(cfg.watcher_missions_dir, mid2).exists())
+                    self.assertIsNone(store.get_active_binding("telegram", "-100888", tid2))
+                    new_msgs = tg.sent_messages[before_msgs:]
+                    self.assertEqual(len(new_msgs), 1)
+                    self.assertEqual(new_msgs[0]["chat_id"], 111)
+                    self.assertEqual(new_msgs[0]["thread_id"], 0)
+                    self.assertIn("[Watch Deleted]", new_msgs[0]["text"])
+                    self.assertIn(mid2, new_msgs[0]["text"])
+
+                    # 3. Mid-turn casual-chat deletion inside a topic routes Alpha's closing reply to DM
+                    c_cr3, b_cr3 = post_bridge_ipc(
+                        "127.0.0.1",
+                        port,
+                        cfg.ipc_token_path,
+                        "/watcher/topic",
+                        {"action": "create", "title": "Delete Mid Turn"},
+                    )
+                    self.assertEqual(c_cr3, 200, b_cr3)
+                    mid3 = b_cr3["mission_id"]
+                    tid3 = b_cr3["thread_id"]
+                    b3 = store.get_active_binding("telegram", "-100888", tid3)
+                    assert b3 is not None
+
+                    class _MidTurnDeleteRunner:
+                        def run_prompt(self, _prompt: str, **_kwargs) -> AgyResult:
+                            ok_d, _m, _dt = router._delete_mission(mid3)
+                            assert ok_d
+                            return AgyResult(
+                                conversation_id="conv-mid-del",
+                                status="SUCCESS",
+                                response=f"Deleted mission {mid3} cleanly.",
+                            )
+
+                    router.runner = _MidTurnDeleteRunner()  # type: ignore[assignment]
+                    before_mid = len(tg.sent_messages)
+                    router._execute_and_deliver_locked(
+                        binding=b3,
+                        envelope="delete this mission",
+                        raw_user_text="delete this mission",
+                        origin="bridge",
+                        show_typing=False,
+                    )
+                    mid_msgs = tg.sent_messages[before_mid:]
+                    self.assertEqual(len(mid_msgs), 1)
+                    self.assertEqual(mid_msgs[0]["chat_id"], 111)
+                    self.assertEqual(mid_msgs[0]["thread_id"], 0)
+                    self.assertIn(f"Deleted mission {mid3} cleanly.", mid_msgs[0]["text"])
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    store.close()
         finally:
             tg.close()
 

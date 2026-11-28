@@ -60,12 +60,20 @@ PYTHONPATH=/home/agy/agy-server python3 -m server.watchers validate <mission_id>
 ```
 Never edit or read raw scraped caches under `watchers/state/*.pending.json`.
 
-## 4. In-Thread Refinement & Archival
+## 4. In-Thread Refinement, Archival & Permanent Deletion
 - When the user replies inside an existing Mission Topic (`[mission: <id> | ...]`):
   - Read `watchers/missions/<id>.json` via `view_file` to inspect current rules.
   - Update `relevance_criteria`, `exclusions`, `schedule`, `config`, or `lifecycle.expires_at` cleanly.
-- When the user says they are done (*"we enrolled"*, *"stop watching"*, *"archive this"*):
-  - Archive the mission and close its Forum Topic via:
+- **Archive (soft close — keeps history & files so it can be resumed later):**
+  - When the user says they are done, enrolled, or want to stop/archive a watcher (*"we enrolled"*, *"stop watching"*, *"archive this"*, *"先归档/停掉"*):
     ```bash
     PYTHONPATH=/home/agy/agy-server python3 -m server.watchers topic archive --id <mission_id>
     ```
+- **Permanent Delete (removes mission spec, state, binding, AND deletes the Telegram Forum Topic):**
+  - When the user explicitly asks to **delete / remove / wipe** a watcher mission (*"delete this watcher"*, *"remove the uv monitor"*, *"彻底删掉这个监控"*, *"把钢琴课监控删了"*) — whether inside that Mission Topic OR from 1:1 DM:
+    1. If inside a Mission Topic, use its bound `<mission_id>` from `[mission: <id> | ...]`. If in 1:1 DM, inspect `watchers/missions/` with `list_dir` / `view_file` to identify the exact `<mission_id>` (if multiple missions match or it's ambiguous, ask the user to confirm which one before deleting).
+    2. Invoke the bridge delete IPC (automatically gated by Telegram `[Approve]` — NEVER manually `rm` files under `watchers/`):
+       ```bash
+       PYTHONPATH=/home/agy/agy-server python3 -m server.watchers topic delete --id <mission_id>
+       ```
+    3. Give a brief confirmation (if deleted from inside the topic itself, your closing confirmation is automatically routed to the user's 1:1 DM).

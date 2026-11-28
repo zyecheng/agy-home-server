@@ -308,6 +308,15 @@ class BridgeStore:
                 (now, binding_id),
             )
 
+    def archive_bindings_for_mission(self, mission_id: str) -> int:
+        now = time.time()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE bindings SET active = 0, updated_at = ? WHERE mission_id = ? AND active = 1",
+                (now, mission_id),
+            )
+            return int(cur.rowcount or 0)
+
     def log_message(
         self,
         binding_id: int,

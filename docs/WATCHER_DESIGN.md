@@ -349,8 +349,9 @@ Verified empirically on `agy-staging` (`agy 1.5.18`): `--json-schema` enforces s
   - `/reset` inside a Mission Topic preserves `mission_id` on the replacement active binding.
   - Telegram `forum_topic_closed` / `forum_topic_reopened` service updates follow the authoritative transition table in Section 4.1.
 - **Symmetric Topic Lifecycle IPC (`POST /watcher/topic`, requires `ipc.token`):**
-  - Supports `action: "create" | "archive" | "reopen"`, invoked via `python3 -m server.watchers topic <create|archive|reopen> ...`.
+  - Supports `action: "create" | "archive" | "reopen" | "delete"`, invoked via `python3 -m server.watchers topic <create|archive|reopen|delete> ...`.
   - `create` is hard-pinned to `WATCHER_FORUM_CHAT_ID`, enforces a rate limit (`5 / min`) and cap (`50` non-archived missions), deduplicates slugs (`-2`, `-3`, ...), writes draft mission with `O_CREAT|O_EXCL` (`status: "scoping"`), stores `initial_request`/`opening_questions`, binds `(chat_id, thread_id, mission_id)` in SQLite, posts the opening context in the new topic, and returns the deep link.
+  - `delete` (also exposed as `/watch delete [id]`) refuses deletion if `state/<id>.lock` is actively held by a running collector, unlinks `missions/<id>.json`, `state/<id>.{state.json,pending.json,lock}`, and `triggers/<id>.req` safely under direct-child containment, archives SQLite bindings for `mission_id`, calls Telegram `deleteForumTopic`, and routes closing confirmations to `primary_dm` when invoked from inside the deleted topic.
 
 ### Natural-Language Dispatch & Refinement (Alpha Skill)
 Add `alpha-workspace/.agents/skills/watch-missions/SKILL.md`:
@@ -364,7 +365,7 @@ Extend `BOT_COMMANDS` (`setMyCommands`) and `BridgeRouter._handle_command`:
 - `/newwatch <title>` — Create a new Mission Topic in `WATCHER_FORUM_CHAT_ID` (or DM-bound draft if unset), bind a `scoping` mission, and reply with the deep link (0 LLM tokens, 0 approval prompts).
 - `/watches` — List all missions (`id`, `status`, `kind`, cadence, last run, next run, pending count / error code).
 - `/watch status [id]` — Show detailed status (`id`, `title`, `status`, `kind`, cadence, last/next run, failures/last error code, `known_entities` & `pending_count`, quiet hours, criteria/exclusions summary).
-- `/watch pause [id]` / `/watch resume [id]` / `/watch run [id]` / `/watch archive [id]` — Inside a Mission Topic, `[id]` is optional (defaults to the topic's bound `mission_id`!). `/watch run` writes `watchers/triggers/<id>.req` (`O_NOFOLLOW`) to wake `agy-watcher-run.path`; `/watch resume` validates runnability, sets `active`, and calls `reopenForumTopic`; `/watch archive` sets `archived` and calls `closeForumTopic`.
+- `/watch pause [id]` / `/watch resume [id]` / `/watch run [id]` / `/watch archive [id]` / `/watch delete [id]` — Inside a Mission Topic, `[id]` is optional (defaults to the topic's bound `mission_id`!). `/watch run` writes `watchers/triggers/<id>.req` (`O_NOFOLLOW`) to wake `agy-watcher-run.path`; `/watch resume` validates runnability, sets `active`, and calls `reopenForumTopic`; `/watch archive` sets `archived` and calls `closeForumTopic`; `/watch delete` permanently removes mission/state/trigger files, archives the SQLite binding, and calls `deleteForumTopic`.
 
 **Conversation context policy for slash commands:**
 - Slash commands (`/watches`, `/newwatch`, `/watch ...`) remain **zero-LLM local commands** and are **not** injected as noisy chat turns into `transcript_full.jsonl` (saving tokens and avoiding clutter).

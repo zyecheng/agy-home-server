@@ -26,7 +26,7 @@ BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "status", "description": "Host & conversation status"},
     {"command": "watches", "description": "List all proactive watch missions"},
     {"command": "newwatch", "description": "Create a new Mission Topic for a watch task"},
-    {"command": "watch", "description": "Manage a mission (status|pause|resume|run|archive)"},
+    {"command": "watch", "description": "Manage a mission (status|pause|resume|run|archive|delete)"},
     {"command": "mirror", "description": "Set SSH mirror mode (full | replies_only | muted)"},
     {"command": "compact", "description": "Compact current conversation context"},
     {"command": "reset", "description": "Archive thread and start a fresh conversation"},
@@ -438,6 +438,16 @@ class TelegramClient:
             return {"ok": True, "dry_run": True}
         return self._api_json(
             "reopenForumTopic",
+            {"chat_id": int(chat_id), "message_thread_id": int(thread_id)},
+            timeout=15,
+            retries=1,
+        )
+
+    def delete_forum_topic(self, chat_id: str | int, thread_id: int) -> dict:
+        if not self.configured:
+            return {"ok": True, "dry_run": True}
+        return self._api_json(
+            "deleteForumTopic",
             {"chat_id": int(chat_id), "message_thread_id": int(thread_id)},
             timeout=15,
             retries=1,
