@@ -1879,13 +1879,14 @@ class BridgeRouter:
                     and int(msg.thread_id) == deleted_topic[1]
                 ):
                     primary = self.store.get_primary_dm_binding("telegram")
-                    if primary is not None:
-                        self.telegram.send_message(
-                            primary.chat_id,
-                            f"[Watch Deleted] {reply}",
-                            thread_id=primary.thread_id,
-                            disable_web_page_preview=True,
-                        )
+                    dm_chat_id = primary.chat_id if primary is not None else str(msg.user_id)
+                    dm_thread_id = primary.thread_id if primary is not None else 0
+                    self.telegram.send_message(
+                        dm_chat_id,
+                        f"[Watch Deleted] {reply}",
+                        thread_id=dm_thread_id,
+                        disable_web_page_preview=True,
+                    )
                     return
             elif sub == "run":
                 try:

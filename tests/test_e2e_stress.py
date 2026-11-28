@@ -1469,6 +1469,367 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
             feed_srv.shutdown()
             feed_srv.server_close()
 
+    def test_08_multi_lens_rewiring_topic_lifecycle_and_long_report_e2e(self) -> None:
+        """Full-process Linux E2E: plan fan-out/close, multi-lens split, degraded upstream, >3500c report upload, live rewiring + 7d replay, topic close/reopen, and in-topic delete -> DM."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from server.config import post_bridge_ipc
+        from server.watchers.ledger import append_ledger_items
+        from server.watchers.schema import (
+            atomic_write_json,
+            load_mission,
+            load_safe_state,
+            mission_path,
+            report_history_dir,
+            report_path,
+            state_path,
+            validate_mission,
+        )
+
+        forum_chat_id = -100777999
+
+        class MultiLensFeedHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/shared.xml":
+                    body = (
+                        b'<?xml version="1.0"?><rss version="2.0"><channel>'
+                        b"<item><guid>sh1</guid><title>Shared Signal 1</title>"
+                        b"<link>https://shared.example/1</link><description>Kernel update</description></item>"
+                        b"<item><guid>sh2</guid><title>Shared Signal 2</title>"
+                        b"<link>https://shared.example/2</link><description>Tooling shift</description></item>"
+                        b"</channel></rss>"
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/rss+xml")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(503)
+                self.end_headers()
+
+        feed_srv = ThreadingHTTPServer(("127.0.0.1", 0), MultiLensFeedHandler)
+        feed_srv.daemon_threads = True
+        feed_base = f"http://127.0.0.1:{feed_srv.server_address[1]}"
+        threading.Thread(target=feed_srv.serve_forever, daemon=True).start()
+
+        try:
+            self.bot = BotProcessHarness(
+                root=self.root,
+                mock_tg=self.tg,
+                agy_bin=FAKE_AGY,
+                debounce_seconds=0.05,
+                extra_env={
+                    "WATCHER_FORUM_CHAT_ID": str(forum_chat_id),
+                    "WATCHER_QUIET_START": "00:00",
+                    "WATCHER_QUIET_END": "00:00",
+                    "WATCHER_STAGE2_TIMEOUT_SECONDS": "45",
+                },
+            )
+            self.bot.start()
+
+            # Register primary DM
+            self.tg.push_message(chat_id=111, text="/id")
+            self.assertTrue(
+                self.tg.wait_for(lambda: any("user_id: 111" in m["text"] for m in self.tg.sent_messages), timeout=10.0)
+            )
+
+            # 1. Multi-output Planning Topic fan-out: plan_create -> 2 child topics -> plan_close
+            c_pc, b_pc = post_bridge_ipc(
+                "127.0.0.1",
+                self.bot.ipc_port,
+                self.bot.token_path,
+                "/watcher/topic",
+                {"action": "plan_create", "title": "Dual Lens Research"},
+            )
+            self.assertEqual(c_pc, 200, b_pc)
+            plan_tid = b_pc["thread_id"]
+
+            c_ch1, b_ch1 = post_bridge_ipc(
+                "127.0.0.1",
+                self.bot.ipc_port,
+                self.bot.token_path,
+                "/watcher/topic",
+                {"action": "create", "title": "Lens Security", "kind": "synthesis"},
+            )
+            c_ch2, b_ch2 = post_bridge_ipc(
+                "127.0.0.1",
+                self.bot.ipc_port,
+                self.bot.token_path,
+                "/watcher/topic",
+                {"action": "create", "title": "Lens Ops", "kind": "synthesis"},
+            )
+            self.assertEqual(c_ch1, 200, b_ch1)
+            self.assertEqual(c_ch2, 200, b_ch2)
+            tid_sec, tid_ops = b_ch1["thread_id"], b_ch2["thread_id"]
+            mid_sec, mid_ops = b_ch1["mission_id"], b_ch2["mission_id"]
+
+            c_pcl, b_pcl = post_bridge_ipc(
+                "127.0.0.1",
+                self.bot.ipc_port,
+                self.bot.token_path,
+                "/watcher/topic",
+                {"action": "plan_close", "thread_id": plan_tid, "summary": "Spawned 2 child synthesis topics."},
+            )
+            self.assertEqual(c_pcl, 200, b_pcl)
+            self.assertTrue(any(c["message_thread_id"] == plan_tid for c in self.tg.closed_topics))
+
+            # 2. Seed shared silent producer + degraded silent producer + configure 2 parallel multi-lens synthesis missions
+            missions_dir = self.bot.workspace / "watchers" / "missions"
+            state_dir = self.bot.workspace / "watchers" / "state"
+            ledger_dir = self.bot.workspace / "watchers" / "ledger"
+            reports_dir = self.bot.workspace / "watchers" / "reports"
+            state_dir.mkdir(parents=True, exist_ok=True)
+
+            m_shared = validate_mission(
+                {
+                    "id": "shared-feed",
+                    "title": "Shared Feed",
+                    "status": "active",
+                    "kind": "rss",
+                    "schedule": {"interval_minutes": 15},
+                    "config": {"url": f"{feed_base}/shared.xml"},
+                    "notify": {"mode": "ledger_only", "quiet_hours": {"disabled": True}},
+                }
+            )
+            m_broken = validate_mission(
+                {
+                    "id": "broken-feed",
+                    "title": "Broken Feed",
+                    "status": "active",
+                    "kind": "rss",
+                    "schedule": {"interval_minutes": 15},
+                    "config": {"url": f"{feed_base}/broken.xml"},
+                    "notify": {"mode": "ledger_only", "quiet_hours": {"disabled": True}},
+                }
+            )
+            m_sec = validate_mission(
+                {
+                    "id": mid_sec,
+                    "title": "Lens Security",
+                    "status": "active",
+                    "kind": "synthesis",
+                    "schedule": {"trigger": "on_upstream_delta", "min_cooldown_minutes": 15},
+                    "config": {
+                        "sources": ["shared-feed", "broken-feed"],
+                        "effort": "low",
+                        "analysis_goal": "LONG_REPORT_TEST security analysis",
+                        "decision_lens": "Security auditor",
+                        "report": {"enabled": True, "max_chars": 16000},
+                    },
+                    "notify": {
+                        "mode": "telegram",
+                        "quiet_hours": {"disabled": True},
+                        "target": {"chat_id": str(forum_chat_id), "thread_id": tid_sec},
+                    },
+                }
+            )
+            m_ops = validate_mission(
+                {
+                    "id": mid_ops,
+                    "title": "Lens Ops",
+                    "status": "active",
+                    "kind": "synthesis",
+                    "schedule": {"trigger": "interval", "interval_minutes": 15},
+                    "config": {
+                        "sources": ["shared-feed"],
+                        "effort": "low",
+                        "decision_lens": "Home server ops",
+                        "report": {"enabled": False},
+                    },
+                    "notify": {
+                        "mode": "telegram",
+                        "quiet_hours": {"disabled": True},
+                        "target": {"chat_id": str(forum_chat_id), "thread_id": tid_ops},
+                    },
+                }
+            )
+            for m in (m_shared, m_broken, m_sec, m_ops):
+                atomic_write_json(mission_path(missions_dir, m["id"]), missions_dir, m)
+            # Pre-mark broken-feed with 2 consecutive failures so after tick it's >= 3 (DEGRADED)
+            atomic_write_json(
+                state_path(state_dir, "broken-feed"),
+                state_dir,
+                {"consecutive_failures": 2, "last_error": "http_status_503", "last_run_at": 100.0},
+            )
+
+            runner_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith(("TELEGRAM_", "BRIDGE_", "AGY_", "WATCHER_"))
+            }
+            runner_env["BRIDGE_ENV_FILE"] = str(self.root / "watcher-ipc" / "watcher.env")
+            runner_env["WATCHER_ALLOW_LOOPBACK_FOR_TESTS"] = "1"
+            runner_env["FAKE_AGY_BRAIN_DIR"] = str(self.bot.brain_dir)
+
+            before_run = len(self.tg.sent_messages)
+            p_run = subprocess.run(
+                [sys.executable, "-m", "server.watchers.runner"],
+                cwd=str(REPO_ROOT),
+                env=runner_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(p_run.returncode, 0, p_run.stderr)
+
+            # Both parallel synthesis lenses received briefs; lens-security explicitly flagged DEGRADED upstream!
+            run_msgs = [m for m in self.tg.sent_messages[before_run:] if m["chat_id"] == forum_chat_id]
+            sec_msgs = [m for m in run_msgs if m["thread_id"] == tid_sec]
+            ops_msgs = [m for m in run_msgs if m["thread_id"] == tid_ops]
+            self.assertEqual(len(sec_msgs), 1, run_msgs)
+            self.assertEqual(len(ops_msgs), 1, run_msgs)
+            self.assertIn("DEGRADED_UPSTREAM_NOTED", sec_msgs[0]["text"])
+            self.assertNotIn("DEGRADED_UPSTREAM_NOTED", ops_msgs[0]["text"])
+
+            # 3. Long living report (> 3,500 chars) via /watch report uploads as .md document!
+            before_docs = len(self.tg.sent_documents)
+            self.tg.push_message(chat_id=forum_chat_id, chat_type="supergroup", thread_id=tid_sec, text="/watch report")
+            ok_doc = self.tg.wait_for(lambda: len(self.tg.sent_documents) > before_docs, timeout=10.0)
+            self.assertTrue(ok_doc, f"Expected .md upload for >3500-char living report; msgs={self.tg.sent_messages[-3:]}")
+            rep_doc = self.tg.sent_documents[-1]
+            self.assertTrue(rep_doc["filename"].startswith(f"report-{mid_sec}-"))
+            self.assertGreater(len(rep_doc["content"]), 3500)
+
+            # 4. Live DAG Rewiring + targeted 7d history replay on new source ONLY
+            m_extra = validate_mission(
+                {
+                    "id": "extra-feed",
+                    "title": "Extra Feed",
+                    "status": "paused",  # Paused so runner won't re-fetch; we seed its historical ledger
+                    "kind": "rss",
+                    "config": {"url": f"{feed_base}/extra.xml"},
+                    "notify": {"mode": "ledger_only"},
+                }
+            )
+            atomic_write_json(mission_path(missions_dir, "extra-feed"), missions_dir, m_extra)
+            from datetime import datetime, timedelta, timezone
+
+            now_utc = datetime.now(timezone.utc)
+            old_ts = (now_utc - timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            recent_ts = (now_utc - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            append_ledger_items(
+                ledger_dir,
+                "extra-feed",
+                [{"id": "ex-old", "title": "Old 20d Entry", "url": "https://extra.example/old", "summary": "old"}],
+                ts=old_ts,
+            )
+            append_ledger_items(
+                ledger_dir,
+                "extra-feed",
+                [{"id": "ex-new", "title": "Recent 2d Entry", "url": "https://extra.example/recent", "summary": "recent"}],
+                ts=recent_ts,
+            )
+            m_ops["config"]["sources"] = ["shared-feed", "extra-feed"]
+            atomic_write_json(mission_path(missions_dir, mid_ops), missions_dir, m_ops)
+
+            # Targeted 7d replay for extra-feed ONLY (keeps shared-feed cursor at 2!)
+            before_replay = len(self.tg.sent_messages)
+            self.tg.push_message(
+                chat_id=forum_chat_id,
+                chat_type="supergroup",
+                thread_id=tid_ops,
+                text="/watch replay extra-feed 7d",
+            )
+            ok_rep = self.tg.wait_for(
+                lambda: any("Queued history replay" in m["text"] for m in self.tg.sent_messages[before_replay:]),
+                timeout=10.0,
+            )
+            self.assertTrue(ok_rep, f"Targeted 7d replay failed: {self.tg.sent_messages[before_replay:]}")
+            st_before_tick = load_safe_state(state_dir, m_ops)
+            self.assertEqual(st_before_tick["cursors"]["shared-feed"], 2)
+            self.assertEqual(st_before_tick["cursors"]["extra-feed"], 1)  # Skips old seq=1, reads recent seq=2!
+
+            before_rewire_tick = len(self.tg.sent_messages)
+            p_rewire = subprocess.run(
+                [sys.executable, "-m", "server.watchers.runner"],
+                cwd=str(REPO_ROOT),
+                env=runner_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(p_rewire.returncode, 0, p_rewire.stderr)
+            ops_rewire_msgs = [
+                m for m in self.tg.sent_messages[before_rewire_tick:] if m["chat_id"] == forum_chat_id and m["thread_id"] == tid_ops
+            ]
+            self.assertEqual(len(ops_rewire_msgs), 1, ops_rewire_msgs)
+            self.assertIn("https://extra.example/recent", ops_rewire_msgs[0]["text"])
+            self.assertNotIn("https://extra.example/old", ops_rewire_msgs[0]["text"])
+
+            # 5. Native Telegram forum_topic_closed / forum_topic_reopened service updates sync mission status
+            self.tg.push_raw_message(
+                {
+                    "from": {"id": 111, "is_bot": False, "first_name": "u"},
+                    "chat": {"id": forum_chat_id, "type": "supergroup"},
+                    "message_thread_id": tid_ops,
+                    "forum_topic_closed": {},
+                }
+            )
+            ok_closed = self.tg.wait_for(
+                lambda: (load_mission(missions_dir, mid_ops) or {}).get("status") == "paused",
+                timeout=10.0,
+            )
+            self.assertTrue(ok_closed, "forum_topic_closed did not pause mission")
+
+            self.tg.push_raw_message(
+                {
+                    "from": {"id": 111, "is_bot": False, "first_name": "u"},
+                    "chat": {"id": forum_chat_id, "type": "supergroup"},
+                    "message_thread_id": tid_ops,
+                    "forum_topic_reopened": {},
+                }
+            )
+            ok_reopened = self.tg.wait_for(
+                lambda: (load_mission(missions_dir, mid_ops) or {}).get("status") == "active",
+                timeout=10.0,
+            )
+            self.assertTrue(ok_reopened, "forum_topic_reopened did not resume mission")
+
+            # 6. Trigger a 2nd report revision so .history/<mid_sec>/ exists, then `/watch delete` INSIDE topic -> DM fallback + full cleanup
+            append_ledger_items(
+                ledger_dir,
+                "shared-feed",
+                [{"id": "sh3", "title": "Shared Signal 3", "url": "https://shared.example/3", "summary": "rev2"}],
+            )
+            p_rev2 = subprocess.run(
+                [sys.executable, "-m", "server.watchers.runner", "--mission", mid_sec, "--force"],
+                cwd=str(REPO_ROOT),
+                env=runner_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(p_rev2.returncode, 0, p_rev2.stderr)
+            hdir_sec = report_history_dir(reports_dir, mid_sec)
+            self.assertTrue(hdir_sec.exists() and any(hdir_sec.glob("*.md")))
+
+            before_del = len(self.tg.sent_messages)
+            self.tg.push_message(chat_id=forum_chat_id, chat_type="supergroup", thread_id=tid_sec, text="/watch delete")
+            ok_del = self.tg.wait_for(
+                lambda: any(
+                    m["chat_id"] == 111 and m["thread_id"] == 0 and "[Watch Deleted]" in m["text"] and mid_sec in m["text"]
+                    for m in self.tg.sent_messages[before_del:]
+                ),
+                timeout=10.0,
+            )
+            self.assertTrue(ok_del, f"In-topic /watch delete did not route confirmation to DM: {self.tg.sent_messages[before_del:]}")
+            self.assertFalse(mission_path(missions_dir, mid_sec).exists())
+            self.assertFalse(report_path(reports_dir, mid_sec).exists())
+            self.assertFalse(hdir_sec.exists())
+            self.assertTrue(any(d["message_thread_id"] == tid_sec for d in self.tg.deleted_topics))
+
+            rc = self.bot.stop(timeout=15.0)
+            self.assertEqual(rc, 0)
+            self.assertNotIn("STAGE2_LOCKOUT_FAILED", self.bot.read_stderr())
+            self.assertNotIn("Traceback (most recent call last)", self.bot.read_stderr())
+            self._check_db_integrity(self.bot.db_path)
+        finally:
+            feed_srv.shutdown()
+            feed_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

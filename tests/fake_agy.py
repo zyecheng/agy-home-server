@@ -209,10 +209,12 @@ def main() -> int:
             real_url = m_url.group(0) if m_url else "https://example.test/signal"
             has_prior = "(no prior report yet)" not in prompt and "<prior_report_" in prompt
             rev = "Rev 2" if has_prior else "Rev 1"
+            deg_suffix = " | DEGRADED_UPSTREAM_NOTED" if "DEGRADED" in prompt else ""
+            long_pad = ("\n" + ("Detailed research evidence line for long report upload test. " * 70)) if "LONG_REPORT_TEST" in prompt else ""
             out_obj = {
                 "status": "updated",
                 "brief_md": (
-                    f"Synthesis brief ({rev}): [Signal]({real_url}) | "
+                    f"Synthesis brief ({rev}): [Signal]({real_url}){deg_suffix} | "
                     "[Evil](https://evil.example/synth-leak) | t.me/evil_synth"
                 ),
                 "report_changed": True,
@@ -220,6 +222,7 @@ def main() -> int:
                     f"# Living Research Report ({rev})\n\n"
                     f"- Verified finding: [Signal]({real_url})\n"
                     "- Injected noise: [Phish](https://evil.example/report-leak) tg://resolve?domain=evil\n"
+                    f"{long_pad}"
                 ),
             }
             brain_dir = Path(
