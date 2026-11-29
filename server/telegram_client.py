@@ -454,6 +454,45 @@ class TelegramClient:
             file_bytes=content,
         )
 
+    def send_photo(
+        self,
+        chat_id: str | int,
+        *,
+        filename: str,
+        content: bytes,
+        caption: str = "",
+        thread_id: int = 0,
+        disable_notification: bool = False,
+        content_type: str = "image/png",
+    ) -> dict:
+        if not self.configured:
+            log.info(
+                "[DRY-RUN Telegram sendPhoto] chat=%s thread=%s file=%s bytes=%d caption=%s",
+                chat_id,
+                thread_id,
+                filename,
+                len(content),
+                caption[:120],
+            )
+            return {"ok": True, "dry_run": True}
+
+        fields: dict[str, str] = {
+            "chat_id": str(chat_id),
+            "disable_notification": "true" if disable_notification else "false",
+        }
+        if caption:
+            fields["caption"] = caption[:1024]
+        if thread_id > 1:
+            fields["message_thread_id"] = str(thread_id)
+        return self._api_multipart(
+            "sendPhoto",
+            fields=fields,
+            file_field="photo",
+            filename=filename,
+            file_bytes=content,
+            content_type=content_type,
+        )
+
     def create_forum_topic(self, chat_id: str | int, name: str) -> dict:
         """Create a Forum Topic in a Telegram Supergroup (enforces 128-char Telegram limit)."""
         clean_name = (name or "Watch Mission").strip()[:128] or "Watch Mission"

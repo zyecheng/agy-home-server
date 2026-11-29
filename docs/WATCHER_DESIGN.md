@@ -256,11 +256,12 @@ Per-mission `config.web_access` controls whether background synthesis can invest
 | `POST /watcher` | `watcher.token` (or `ipc.token` in tests) | Delivery of `delta`, `synthesis_delta`, `expired`, `checkin`, `failure_alert`, `failure_recovered` |
 | `POST /watcher/topic` | `ipc.token` | `action: "plan_create" | "bind" | "plan_close" | "create" | "archive" | "reopen" | "delete"` |
 | `POST /watcher/dry-run` | `ipc.token` | CaMeL-safe 1-shot 0-tool synthesis preview (posts preview directly to topic; returns metadata only to stdout by default; zero cursor/report mutations) |
+| `POST /watcher/graph-preview` | `ipc.token` | Renders a Graphviz PNG (`dot -Tpng`, `shell=False`, 5s timeout) of a proposed Planning Blueprint (`spec`) or live DAG and sends via Telegram `sendPhoto` |
 
 ### 6.2 Zero-LLM Telegram Slash Commands
 - `/newwatch <title>` — Creates an Unbound Planning Topic (`Plan: <title>`) and replies with its deep link.
 - `/watches` — Lists all missions (`id`, `status`, `kind`, `notify.mode`, cadence, last/next run, pending/error status).
-- `/watches graph` — Renders the live DAG in compact ASCII (producers → synthesis edges, status, cadence, unread ledger counts per edge).
+- `/watches graph [ascii]` — Renders the live DAG as a color-coded Graphviz PNG (`sendPhoto`, falling back to ASCII automatically if `dot` is absent; `/watches graph ascii` prints copy-pasteable text).
 - `/watch status [id]` — Detailed mission metadata, upstream health, cursors, criteria/exclusions, and living-report status.
 - `/watch report [id]` — Delivers `watchers/reports/<id>.md` (inline if `<= 3,500` chars; `.md` `sendDocument` if longer).
 - `/watch replay [mission_id] <source_id|all> <all|7d|30d|N>` — Rewinds cursor(s) and triggers immediate re-synthesis.

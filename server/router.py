@@ -55,7 +55,13 @@ from .transcript import (
     strip_bridge_header,
 )
 from .watchers.collectors import _safe_http_url, prune_ephemeral_brain_dir
-from .watchers.graph import find_active_dependents, format_dag_ascii
+from .watchers.graph import (
+    find_active_dependents,
+    format_dag_ascii,
+    render_blueprint_dot,
+    render_dot_to_png,
+    render_live_dag_dot,
+)
 from .watchers.ledger import read_ledger_entries
 from .watchers.runner import reset_synthesis_cursors
 from .watchers.schema import (
@@ -1819,8 +1825,30 @@ class BridgeRouter:
 
         if cmd == "/watches":
             if arg == "graph":
+                missions_all = list_missions(self.config.watcher_missions_dir)
+                want_ascii = len(parts) > 2 and parts[2].lower() == "ascii"
+                png_bytes: bytes | None = None
+                if not want_ascii and missions_all:
+                    dot_src = render_live_dag_dot(
+                        missions_all,
+                        state_dir=self.config.watcher_state_dir,
+                        ledger_dir=self.config.watcher_ledger_dir,
+                    )
+                    png_bytes = render_dot_to_png(dot_src)
+                if png_bytes:
+                    try:
+                        self.telegram.send_photo(
+                            msg.chat_id,
+                            filename="research-dag.png",
+                            content=png_bytes,
+                            caption=f"Research & Synthesis DAG ({len(missions_all)} nodes) · `/watches graph ascii` for text",
+                            thread_id=msg.thread_id,
+                        )
+                        return
+                    except Exception:
+                        log.warning("sendPhoto failed for /watches graph; falling back to ASCII", exc_info=True)
                 graph_txt = format_dag_ascii(
-                    list_missions(self.config.watcher_missions_dir),
+                    missions_all,
                     state_dir=self.config.watcher_state_dir,
                     ledger_dir=self.config.watcher_ledger_dir,
                 )
@@ -2902,6 +2930,63 @@ class BridgeRouter:
             out["brief_md"] = brief_md
             out["report_preview_md"] = report_md[:4000]
         return out
+
+    def handle_watcher_graph_preview(self, payload: dict) -> dict:
+        """Render a live DAG or proposed Planning Topic blueprint as a Graphviz PNG and send via Telegram."""
+        raw_tid = payload.get("thread_id")
+        try:
+            thread_id = int(raw_tid) if raw_tid is not None else 0
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "invalid_thread_id"}
+
+        if thread_id > 0:
+            if self.config.watcher_forum_chat_id is None:
+                return {"ok": False, "error": "watcher_forum_chat_id_not_configured"}
+            chat_id = str(self.config.watcher_forum_chat_id)
+        else:
+            dm_chat = self._resolve_primary_dm_chat_id()
+            if not dm_chat:
+                return {"ok": False, "error": "no_primary_dm_chat"}
+            chat_id = dm_chat
+
+        caption = str(payload.get("caption") or "").strip()[:900]
+        spec = payload.get("spec")
+        if isinstance(spec, dict):
+            try:
+                dot_src = render_blueprint_dot(spec)
+            except MissionValidationError as exc:
+                return {"ok": False, "error": str(exc)}
+            filename = "dag-blueprint.png"
+            if not caption:
+                caption = str(spec.get("title") or "Proposed Research DAG Blueprint")[:200]
+        else:
+            missions_all = list_missions(self.config.watcher_missions_dir)
+            dot_src = render_live_dag_dot(
+                missions_all,
+                state_dir=self.config.watcher_state_dir,
+                ledger_dir=self.config.watcher_ledger_dir,
+            )
+            filename = "research-dag.png"
+            if not caption:
+                caption = f"Research & Synthesis DAG ({len(missions_all)} nodes)"
+
+        png_bytes = render_dot_to_png(dot_src)
+        if not png_bytes:
+            return {"ok": False, "error": "graphviz_dot_unavailable"}
+
+        try:
+            self.telegram.send_photo(
+                chat_id,
+                filename=filename,
+                content=png_bytes,
+                caption=caption,
+                thread_id=thread_id,
+            )
+        except Exception as exc:
+            log.exception("Failed sending graph preview photo")
+            return {"ok": False, "error": f"telegram_send_photo_failed:{type(exc).__name__}"}
+
+        return {"ok": True, "chat_id": chat_id, "thread_id": thread_id, "bytes": len(png_bytes)}
 
     def _handle_synthesis_delta_event(
         self,

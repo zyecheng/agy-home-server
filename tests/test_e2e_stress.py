@@ -1408,19 +1408,56 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
             self.assertNotIn("evil.example", rep_txt)
             self.assertNotIn("tg://", rep_txt)
 
-            # Interactive Telegram commands: /watches graph, /watch report, /watch delete guard, /watch replay
+            # Interactive Telegram commands: /watches graph (PNG when dot installed), /watches graph ascii, /watch report, /watch delete guard, /watch replay
+            import shutil as _shutil
+
             self.tg.push_message(chat_id=111, text="/watches graph")
+            self.tg.push_message(chat_id=111, text="/watches graph ascii")
             self.tg.push_message(chat_id=111, text="/watch report dag-synth-1")
             self.tg.push_message(chat_id=111, text="/watch delete dag-rss-a")
             self.tg.push_message(chat_id=111, text="/watch replay dag-synth-1 all all")
+            has_dot = bool(_shutil.which("dot"))
             ok_cmds = self.tg.wait_for(
                 lambda: any("Synthesis Pipelines:" in m["text"] for m in self.tg.sent_messages)
+                and (
+                    (not has_dot)
+                    or any(
+                        p["chat_id"] == 111 and p["content_bytes"].startswith(b"\x89PNG\r\n\x1a\n")
+                        for p in self.tg.sent_photos
+                    )
+                )
                 and any("Living Research Report (Rev 1)" in m["text"] for m in self.tg.sent_messages)
                 and any("Cannot delete 'dag-rss-a'" in m["text"] for m in self.tg.sent_messages)
                 and any("Queued history replay for 'dag-synth-1'" in m["text"] for m in self.tg.sent_messages),
                 timeout=15.0,
             )
-            self.assertTrue(ok_cmds, f"DAG Telegram commands failed: {self.tg.sent_messages[-6:]}")
+            self.assertTrue(ok_cmds, f"DAG Telegram commands failed: msgs={self.tg.sent_messages[-6:]} photos={len(self.tg.sent_photos)}")
+
+            # Visual Planning Blueprint preview IPC (/watcher/graph-preview)
+            if has_dot:
+                from server.config import post_bridge_ipc
+
+                before_gp = len(self.tg.sent_photos)
+                c_gp, b_gp = post_bridge_ipc(
+                    "127.0.0.1",
+                    self.bot.ipc_port,
+                    self.bot.token_path,
+                    "/watcher/graph-preview",
+                    {
+                        "thread_id": 701,
+                        "spec": {
+                            "title": "Blueprint Preview Test",
+                            "nodes": [
+                                {"id": "dag-rss-a", "kind": "rss", "schedule": "6h", "role": "reuse"},
+                                {"id": "dag-synth-1", "kind": "synthesis", "schedule": "Sun 18:00", "role": "new_synthesis", "report": True, "sources": ["dag-rss-a"]},
+                            ],
+                        },
+                    },
+                )
+                self.assertEqual(c_gp, 200, b_gp)
+                self.assertTrue(b_gp["ok"])
+                self.assertGreater(len(self.tg.sent_photos), before_gp)
+                self.assertTrue(self.tg.sent_photos[-1]["content_bytes"].startswith(b"\x89PNG\r\n\x1a\n"))
 
             # Running watcher tick after /watch replay produces Rev 2 living report!
             p_rep = subprocess.run(

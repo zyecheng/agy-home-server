@@ -59,6 +59,7 @@ class MockTelegramServer:
 
         self.sent_messages: list[dict] = []
         self.sent_documents: list[dict] = []
+        self.sent_photos: list[dict] = []
         self.edited_messages: list[dict] = []
         self.answered_callbacks: list[dict] = []
         self.chat_actions: list[dict] = []
@@ -166,6 +167,12 @@ class MockTelegramServer:
                 if method == "sendDocument":
                     fields, files = _parse_multipart(ctype, raw_body)
                     rec = mock_self._record_send_document(fields, files)
+                    self._send_json(200, {"ok": True, "result": {"message_id": rec["message_id"]}})
+                    return
+
+                if method == "sendPhoto":
+                    fields, files = _parse_multipart(ctype, raw_body)
+                    rec = mock_self._record_send_photo(fields, files)
                     self._send_json(200, {"ok": True, "result": {"message_id": rec["message_id"]}})
                     return
 
@@ -458,6 +465,27 @@ class MockTelegramServer:
                 "ts": time.time(),
             }
             self.sent_documents.append(rec)
+            self._record_cond.notify_all()
+            return rec
+
+    def _record_send_photo(
+        self, fields: dict[str, str], files: dict[str, tuple[str, bytes]]
+    ) -> dict:
+        with self._record_cond:
+            msg_id = self._next_message_id
+            self._next_message_id += 1
+            filename, content = files.get("photo", ("", b""))
+            rec = {
+                "message_id": msg_id,
+                "chat_id": int(fields.get("chat_id") or 0),
+                "thread_id": int(fields.get("message_thread_id") or 0),
+                "caption": fields.get("caption", ""),
+                "disable_notification": fields.get("disable_notification") == "true",
+                "filename": filename,
+                "content_bytes": content,
+                "ts": time.time(),
+            }
+            self.sent_photos.append(rec)
             self._record_cond.notify_all()
             return rec
 

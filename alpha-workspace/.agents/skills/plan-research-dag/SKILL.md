@@ -25,12 +25,17 @@ When the user asks in **1:1 DM** to start monitoring, researching, or synthesizi
 ## 2. Goal-First DAG Blueprint (Inside `[planning_topic: chat_id=... | thread_id=...]`)
 1. **Reuse first:** Inspect existing `watchers/missions/` to reuse active producers whenever they already cover part of the goal.
 2. **Lightest Tier-A collector:** For any new source, find the official GitHub repo, RSS/Atom feed, or direct URL via `search_web`, then run `probe "<url>"` (`github_releases` → `rss` → `http_diff` [add optional `config.ignore_regex` for noisy timestamps/counters] → `web_scout` only if JS-rendered/blocked/open-web).
-3. **Propose a compact ASCII DAG blueprint** matching one of 4 archetypes:
+3. **Propose a visual DAG blueprint** matching one of 4 archetypes:
    - **Weekly Radar:** `N` silent `ledger_only` producers → 1 `cron`/`interval` `synthesis` digest.
    - **Living Dossier:** producers/scouts → 1 `synthesis` with `config.report.enabled: true` (`watchers/reports/<id>.md`).
    - **Multi-Lens Split:** 1 shared `ledger_only` producer → 2+ `synthesis` missions with distinct `config.decision_lens` (role + decision question) & topics.
    - **Signal → Personal Impact:** release/policy feeds → `on_upstream_delta` synthesis (optional `config.min_new_events`) evaluated against user constraints.
    *(Silent producers set `notify.mode: "ledger_only"`, `notify.target: null` — they need NO Telegram Topic. Synthesis nodes can set `config.bootstrap_lookback` to `10`, `"7d"`, `"30d"`, `"all"`, or `0`, and `config.web_access` to `"none"` [strict 0-tool for private/sensitive goals], `"search_only"` [sandboxed `search_web`, `max_searches` 1..5], or `"search_and_fetch"` [adds Closed-World URL fetching of full blog posts/docs, `max_fetches` 1..4].)*
+   - Send a rendered **Graphviz PNG diagram** directly into this Planning Topic (`--thread-id <tid>` from `[planning_topic: ...]`) before asking for confirmation (fall back to a compact text summary only if Graphviz is unavailable):
+     ```bash
+     PYTHONPATH=/home/agy/agy-server python3 -m server.watchers graph-preview --thread-id <tid> \
+       --spec '{"title":"<Goal Title>","nodes":[{"id":"<src>","kind":"rss","schedule":"6h","role":"reuse"},{"id":"<new_src>","kind":"github_releases","schedule":"1d","role":"new_silent"},{"id":"<synth>","kind":"synthesis","schedule":"Sun 18:00","role":"new_synthesis","web_access":"search_and_fetch","report":true,"sources":["<src>","<new_src>"]}]}'
+     ```
 4. **Optional 1-shot dry-run preview:** For a `synthesis` mission over existing ledgers, write the `scoping` spec and preview before activating (0 cursor/report mutations):
    ```bash
    PYTHONPATH=/home/agy/agy-server python3 -m server.watchers dry-run <synth_id> --thread-id <tid>

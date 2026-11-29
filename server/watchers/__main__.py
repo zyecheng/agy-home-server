@@ -173,6 +173,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Include sanitized brief/report text in JSON stdout (for local CLI inspection)",
     )
 
+    gp_p = sub.add_parser(
+        "graph-preview",
+        help="Render a Graphviz PNG of a proposed blueprint (--spec) or live DAG and send it to Telegram",
+    )
+    gp_p.add_argument("--thread-id", type=int, default=0, help="Target Forum Topic thread_id (0 = primary DM)")
+    gp_p.add_argument("--spec", default="", help="JSON blueprint object: {title, nodes:[{id,kind,schedule,role,sources,...}]}")
+    gp_p.add_argument("--caption", default="", help="Optional Telegram photo caption")
+
     ns = parser.parse_args(argv)
     if ns.cmd == "topic":
         return _cmd_topic(ns)
@@ -300,6 +308,34 @@ def main(argv: list[str] | None = None) -> int:
             "/watcher/dry-run",
             payload,
             timeout=130.0,
+        )
+        print(json.dumps(body, indent=2))
+        return 0 if code == 200 and body.get("ok") else 1
+    if ns.cmd == "graph-preview":
+        repo_root = Path(__file__).resolve().parent.parent.parent
+        url_host, ipc_port, token_path, _timeout = load_ipc_client_settings(repo_root)
+        payload: dict[str, object] = {}
+        if ns.thread_id:
+            payload["thread_id"] = ns.thread_id
+        if ns.caption:
+            payload["caption"] = ns.caption
+        if ns.spec.strip():
+            try:
+                spec_obj = json.loads(ns.spec)
+            except json.JSONDecodeError as exc:
+                print(json.dumps({"ok": False, "error": f"Invalid --spec JSON: {exc}"}, indent=2))
+                return 1
+            if not isinstance(spec_obj, dict):
+                print(json.dumps({"ok": False, "error": "--spec must be a JSON object"}, indent=2))
+                return 1
+            payload["spec"] = spec_obj
+        code, body = post_bridge_ipc(
+            url_host,
+            ipc_port,
+            token_path,
+            "/watcher/graph-preview",
+            payload,
+            timeout=30.0,
         )
         print(json.dumps(body, indent=2))
         return 0 if code == 200 and body.get("ok") else 1

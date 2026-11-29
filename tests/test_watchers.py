@@ -3018,6 +3018,83 @@ class HealthAndRunnerLifecycleTests(unittest.TestCase):
             finally:
                 tg.close()
 
+    def test_graphviz_dot_blueprint_png_and_preview_ipc(self) -> None:
+        import shutil
+        from server.watchers.graph import (
+            render_blueprint_dot,
+            render_dot_to_png,
+            render_live_dag_dot,
+        )
+
+        # 1. Blueprint DOT generation escapes HTML/DOT injection safely
+        dot_bp = render_blueprint_dot(
+            {
+                "title": 'Home <Radar> & "Quotes"',
+                "nodes": [
+                    {"id": "simon-willison", "kind": "rss", "schedule": "6h", "role": "reuse"},
+                    {"id": "claude-code", "kind": "github_releases", "schedule": "1d", "role": "new_silent"},
+                    {
+                        "id": "home-radar",
+                        "kind": "synthesis",
+                        "schedule": "Sun 18:00",
+                        "role": "new_synthesis",
+                        "web_access": "search_and_fetch",
+                        "report": True,
+                        "sources": ["simon-willison", "claude-code"],
+                    },
+                ],
+            }
+        )
+        self.assertIn("digraph research_dag", dot_bp)
+        self.assertIn("REUSE EXISTING", dot_bp)
+        self.assertIn("NEW SILENT", dot_bp)
+        self.assertIn("search_and_fetch", dot_bp)
+        self.assertIn("p_simon_willison -> s_home_radar", dot_bp)
+        self.assertIn("&lt;Radar&gt;", dot_bp)
+
+        # 2. Missing dot binary returns None gracefully (ASCII fallback path)
+        self.assertIsNone(render_dot_to_png(dot_bp, dot_bin="/nonexistent/definitely-no-dot"))
+
+        # 3. Live DOT rendering + real PNG verification if graphviz `dot` is installed
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sdir = root / "state"
+            ldir = root / "ledger"
+            sdir.mkdir()
+            ldir.mkdir()
+            p0 = validate_mission(
+                {
+                    "id": "p0-feed",
+                    "title": "P0",
+                    "status": "active",
+                    "kind": "rss",
+                    "config": {"url": "https://example.test/rss"},
+                    "notify": {"mode": "ledger_only"},
+                }
+            )
+            s1 = validate_mission(
+                {
+                    "id": "s1-synth",
+                    "title": "S1",
+                    "status": "active",
+                    "kind": "synthesis",
+                    "config": {"sources": ["p0-feed"], "report": {"enabled": True}},
+                }
+            )
+            atomic_write_json(state_path(sdir, "p0-feed"), sdir, {"consecutive_failures": 3, "last_error": "http_503"})
+            dot_live = render_live_dag_dot([p0, s1], state_dir=sdir, ledger_dir=ldir)
+            self.assertIn("DEGRADED (3 fails)", dot_live)
+            self.assertIn("stale!", dot_live)
+
+            if shutil.which("dot"):
+                png_bp = render_dot_to_png(dot_bp)
+                png_live = render_dot_to_png(dot_live)
+                self.assertIsNotNone(png_bp)
+                self.assertIsNotNone(png_live)
+                assert png_bp is not None and png_live is not None
+                self.assertTrue(png_bp.startswith(b"\x89PNG\r\n\x1a\n"))
+                self.assertTrue(png_live.startswith(b"\x89PNG\r\n\x1a\n"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -268,13 +268,13 @@ All tests run completely isolated from the live daemon (ephemeral IPC port, temp
 | `server/hook_scout_guard.py` | Quarantined `web_scout` `PreToolUse` hook (`search_web` + `finish` only, fail-closed search budget) |
 | `server/watchers/schema.py` | v1/v2.1 mission schemas, state/report/history persistence, `O_NOFOLLOW` containment, canonical status transitions |
 | `server/watchers/ledger.py` | Append-only bounded JSONL ledger writer/reader (`seq`, `trust_level`, `event_kind`, `7d`/`30d` lookbacks) |
-| `server/watchers/graph.py` | Kahn topological sort, acyclicity & depth `<= 3` validation, dependent guard, ASCII DAG renderer |
+| `server/watchers/graph.py` | Kahn topological sort, acyclicity & depth `<= 3` validation, dependent guard, ASCII + Graphviz DOT/PNG DAG renderer |
 | `server/watchers/cron.py` | Zero-dependency stdlib 5-field cron parser/evaluator in `BRIDGE_TIMEZONE` |
 | `server/watchers/ssrf.py` | IP-pinned SSRF protection (IPv4/IPv6/NAT64/6to4/Teredo), redirect hop re-validation, wall-clock deadlines |
 | `server/watchers/collectors.py` | Stage-1 collectors (`rss`, `github_releases`, `http_diff` w/ `ignore_regex`, quarantined `web_scout`) + safe URL `probe` |
 | `server/watchers/runner.py` | Topological DAG scheduler, tier-split concurrency, `[upstream_health]`, two-phase cursor/pending commit |
 | `server/watchers/health.py` | 0-LLM host health watchdog + daily online SQLite backup (`agy-health.service`) |
-| `server/watchers/__main__.py` | Watcher CLI (`probe`, `validate-graph`, `dry-run`, `topic plan-create|bind|plan-close|create|archive|reopen|delete`) |
+| `server/watchers/__main__.py` | Watcher CLI (`probe`, `validate-graph`, `dry-run`, `graph-preview`, `topic plan-create|bind|plan-close|create|archive|reopen|delete`) |
 | `server/alpha_ssh.py` | Read-only SSH helper CLI (`alpha-ssh`) |
 | `server/set_env.py` | Exclusive `0600` atomic `.env` updater |
 | `scripts/deploy.ps1` & `deploy-local.sh` | Windows → Linux SSH deploy & on-box dev-to-prod deploy (runs offline Tier 1 gate, supports `--service-user`, verifies `/health`) |

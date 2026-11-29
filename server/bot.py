@@ -210,6 +210,11 @@ def start_ipc_server(
                     code = 400
                 self._send_json(code, res)
                 return
+            if self.path == "/watcher/graph-preview":
+                res = router.handle_watcher_graph_preview(payload)
+                code = 200 if res.get("ok") else 400
+                self._send_json(code, res)
+                return
             self._send_json(404, {"error": "not_found"})
 
     server = _BoundedIPCServer((config.ipc_host, config.ipc_port), Handler)
