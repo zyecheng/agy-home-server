@@ -33,9 +33,11 @@ from pathlib import Path
 from typing import Any
 
 from server.config import post_bridge_ipc
+from server.watchers.graph import validate_graph
 from server.watchers.ledger import read_ledger_entries
 from server.watchers.schema import (
     atomic_write_json,
+    list_missions,
     mission_path,
     report_history_dir,
     report_note_path,
@@ -107,7 +109,7 @@ class Tier3LLMQualificationTest(unittest.TestCase):
             approval_timeout_seconds=60.0,
             extra_env={
                 "AGY_BRAIN_DIR": str(Path.home() / ".gemini/antigravity-cli/brain"),
-                "AGY_TIMEOUT_SECONDS": "120",
+                "AGY_TIMEOUT_SECONDS": "180",
                 "WATCHER_FORUM_CHAT_ID": str(self.forum_chat_id),
                 "WATCHER_QUIET_START": "00:00",
                 "WATCHER_QUIET_END": "00:00",
@@ -663,6 +665,312 @@ class Tier3LLMQualificationTest(unittest.TestCase):
             any(u in (q4_msgs[0]["text"] + "\n" + q4_rep) for u in scout_urls),
             f"No verbatim scout URL cited. scout_urls={scout_urls}",
         )
+
+    # ------------------------------------------------------------------
+    # Q5: Full Conversational Alpha E2E Lifecycle
+    #     DM plan-create -> Plan Topic activation & bind -> Multi-turn DAG execution ->
+    #     Live DAG rewiring via Alpha (new producer added) -> Continued execution ->
+    #     Full deletion via Alpha (synthesis + both silent producers)
+    # ------------------------------------------------------------------
+    def test_q5_full_alpha_conversational_dag_create_execute_rewire_and_delete(self) -> None:
+        routes: dict[str, tuple[str, bytes]] = {}
+        hits: list[str] = []
+        srv, port = self._start_mock_server(routes, hits)
+        base = f"http://127.0.0.1:{port}"
+        feed_a_url = f"{base}/feed-a.xml"
+        feed_b_url = f"{base}/feed-b.xml"
+        a1_url = f"{base}/kernel-612"
+        a2_url = f"{base}/kernel-612-1"
+        b1_url = f"{base}/systemd-257"
+
+        routes["/feed-a.xml"] = (
+            "application/rss+xml",
+            _rss_xml(
+                "Linux Kernel Feed",
+                [
+                    {
+                        "guid": "k1",
+                        "title": "Linux Kernel 6.12 LTS Released with Sched_Ext",
+                        "link": a1_url,
+                        "description": "Linux 6.12 LTS brings sched_ext extensible scheduling and improved NVMe power management.",
+                    }
+                ],
+            ),
+        )
+        routes["/feed-b.xml"] = (
+            "application/rss+xml",
+            _rss_xml(
+                "Systemd Releases Feed",
+                [
+                    {
+                        "guid": "s1",
+                        "title": "Systemd 257 Adds Zero-Downtime Socket Handoff",
+                        "link": b1_url,
+                        "description": "Systemd 257 introduces seamless socket handoff for daemon upgrades on Linux servers.",
+                    }
+                ],
+            ),
+        )
+
+        # Auto-approve Alpha's interactive tool calls via real Telegram inline buttons and audit count
+        approvals_seen: list[str] = []
+
+        def _approve_policy(rec: dict[str, Any]) -> tuple[str, float, int]:
+            approvals_seen.append(str(rec.get("text") or "")[:120])
+            return ("approve", 0.05, 111)
+
+        self.tg.set_approval_policy(_approve_policy)
+
+        try:
+            # 1. DM Handoff: Ask Alpha in 1:1 DM to start a new research DAG -> Alpha runs `topic plan-create`
+            before_dm = len(self.tg.sent_messages)
+            self.tg.push_message(
+                chat_id=111,
+                text=(
+                    "I want to start a new research DAG to monitor Linux kernel updates for my home server "
+                    "and maintain a living synthesis report. Please follow your plan-research-dag skill and "
+                    "create an Unbound Planning Topic via `topic plan-create` and give me the link."
+                ),
+            )
+            ok_plan = self.tg.wait_for(
+                lambda: len(self.tg.created_topics) >= 1
+                and any(
+                    m["chat_id"] == 111 and m["thread_id"] == 0 and "t.me/c/" in m["text"]
+                    for m in self.tg.sent_messages[before_dm:]
+                ),
+                timeout=120.0,
+            )
+            self.assertTrue(
+                ok_plan,
+                f"Alpha DM plan-create failed. topics={self.tg.created_topics} msgs={self.tg.sent_messages[before_dm:]} stderr={self.bot.read_stderr()}",
+            )
+            plan_topic = self.tg.created_topics[-1]
+            plan_tid = int(plan_topic["message_thread_id"])
+            print(
+                f"\n[QUAL Q5-Stage1 DM Handoff] Created topic={plan_topic} approvals={len(approvals_seen)}",
+                flush=True,
+            )
+            self.assertTrue(
+                str(plan_topic.get("name") or "").startswith("Plan:"),
+                f"Expected unbound Plan: topic, got {plan_topic}",
+            )
+
+            # 2. Inside the Planning Topic: Confirm exact local test RSS URL -> Alpha creates silent producer + synthesis + validate-graph + topic bind
+            before_act = len(self.tg.sent_messages)
+            self.tg.push_message(
+                chat_id=self.forum_chat_id,
+                chat_type="supergroup",
+                thread_id=plan_tid,
+                topic_name=str(plan_topic["name"]),
+                text=(
+                    f"Confirmed! Go ahead and activate this DAG right now with NO further questions:\n"
+                    f"1) Create a silent `ledger_only` RSS producer (`status: active`, `notify.mode: ledger_only`, `notify.target: null`, `schedule.interval_minutes: 60`) "
+                    f"with exact URL `{feed_a_url}` (skip `probe` since this is a local test feed).\n"
+                    f"2) Create a `synthesis` mission (`status: active`, `schedule.trigger: on_upstream_delta`, `schedule.min_cooldown_minutes: 15`, "
+                    f"`config.web_access: none`, `config.effort: low`, `config.report.enabled: true`) subscribing to that producer, "
+                    f"tracking Linux kernel updates for a home server.\n"
+                    f"3) Run `validate-graph` and bind THIS planning topic (`--thread-id {plan_tid}`) to the synthesis mission using `topic bind`."
+                ),
+            )
+            def _is_non_approval_topic_msg(m: dict[str, Any]) -> bool:
+                txt = str(m.get("text") or "")
+                return m.get("thread_id") == plan_tid and not txt.startswith("Approval required")
+
+            ok_bind = self.tg.wait_for(
+                lambda: any(e["message_thread_id"] == plan_tid for e in self.tg.edited_topics)
+                and any(_is_non_approval_topic_msg(m) for m in self.tg.sent_messages[before_act:]),
+                timeout=200.0,
+            )
+            missions_after_create = list_missions(self.missions_dir)
+            print(
+                f"[QUAL Q5-Stage2 Activation] edited_topics={self.tg.edited_topics} "
+                f"missions={[(m['id'], m['kind'], m['status'], (m.get('notify') or {}).get('mode')) for m in missions_after_create]} "
+                f"approvals={len(approvals_seen)}",
+                flush=True,
+            )
+            self.assertTrue(
+                ok_bind,
+                f"Alpha failed to bind/activate DAG in Planning Topic. edited={self.tg.edited_topics} "
+                f"missions={missions_after_create} msgs={self.tg.sent_messages[before_act:]}",
+            )
+            validate_graph(missions_after_create)
+
+            prod_a_list = [
+                m for m in missions_after_create
+                if m.get("kind") == "rss"
+                and m.get("status") == "active"
+                and (m.get("notify") or {}).get("mode") == "ledger_only"
+                and (m.get("config") or {}).get("url") == feed_a_url
+            ]
+            synth_list = [
+                m for m in missions_after_create
+                if m.get("kind") == "synthesis" and m.get("status") == "active"
+            ]
+            self.assertEqual(len(prod_a_list), 1, f"Expected 1 active ledger_only producer for Feed A: {missions_after_create}")
+            self.assertEqual(len(synth_list), 1, f"Expected 1 active synthesis mission: {missions_after_create}")
+            prod_a_id = str(prod_a_list[0]["id"])
+            synth_id = str(synth_list[0]["id"])
+            self.assertIn(prod_a_id, (synth_list[0].get("config") or {}).get("sources") or [])
+            self.assertTrue(bool(((synth_list[0].get("config") or {}).get("report") or {}).get("enabled")))
+
+            # 3. Multi-Turn DAG Execution: Round 1 (Kernel 6.12 LTS) + Round 2 (Kernel 6.12.1 NVMe fix)
+            before_r1 = len(self.tg.sent_messages)
+            t_r1 = self._run_watcher_tick()
+            r1_msgs = [m for m in self.tg.sent_messages[before_r1:] if _is_non_approval_topic_msg(m)]
+            rep_r1 = safe_read_text(report_path(self.reports_dir, synth_id), self.reports_dir) or ""
+            print(
+                f"[QUAL Q5-Stage3 Round1] tick={t_r1['results']}\nBrief R1: {r1_msgs[0]['text'] if r1_msgs else '(none)'}",
+                flush=True,
+            )
+            self.assertGreaterEqual(len(r1_msgs), 1, f"Round 1 synthesis did not deliver: {t_r1}")
+            self.assertIn(a1_url, r1_msgs[0]["text"] + "\n" + rep_r1)
+            self.assertTrue(bool(rep_r1), "Living report was not created in Round 1")
+
+            routes["/feed-a.xml"] = (
+                "application/rss+xml",
+                _rss_xml(
+                    "Linux Kernel Feed",
+                    [
+                        {
+                            "guid": "k1",
+                            "title": "Linux Kernel 6.12 LTS Released with Sched_Ext",
+                            "link": a1_url,
+                            "description": "Linux 6.12 LTS brings sched_ext extensible scheduling and improved NVMe power management.",
+                        },
+                        {
+                            "guid": "k2",
+                            "title": "Linux Kernel 6.12.1 Fixes NVMe Suspend Regression",
+                            "link": a2_url,
+                            "description": "Urgent 6.12.1 point release resolves an NVMe timeout regression affecting Mini PCs.",
+                        },
+                    ],
+                ),
+            )
+            before_r2 = len(self.tg.sent_messages)
+            self._run_watcher_tick(mission_id=prod_a_id, force=True)
+            t_r2 = self._run_watcher_tick(mission_id=synth_id, force=True)
+            r2_msgs = [m for m in self.tg.sent_messages[before_r2:] if _is_non_approval_topic_msg(m)]
+            rep_r2 = safe_read_text(report_path(self.reports_dir, synth_id), self.reports_dir) or ""
+            print(
+                f"[QUAL Q5-Stage3 Round2] tick={t_r2['results']}\nBrief R2: {r2_msgs[0]['text'] if r2_msgs else '(none)'}",
+                flush=True,
+            )
+            self.assertGreaterEqual(len(r2_msgs), 1, f"Round 2 synthesis did not deliver: {t_r2}")
+            self.assertIn("6.12.1", (r2_msgs[0]["text"] + "\n" + rep_r2).lower())
+            hdir = report_history_dir(self.reports_dir, synth_id)
+            self.assertTrue(hdir.exists() and any(hdir.glob("*.md")), "Expected .history snapshot after Round 2")
+
+            # 4. Live Dependency Graph Update via Alpha inside the SAME Mission Topic (add Feed B silent producer + rewire sources)
+            before_rewire = len(self.tg.sent_messages)
+            self.tg.push_message(
+                chat_id=self.forum_chat_id,
+                chat_type="supergroup",
+                thread_id=plan_tid,
+                text=(
+                    f"Please expand this research mission right now (no questions): "
+                    f"1) Create a second silent `ledger_only` RSS producer (`status: active`, `notify.mode: ledger_only`, `notify.target: null`, `schedule.interval_minutes: 60`) "
+                    f"tracking exact URL `{feed_b_url}` (Systemd releases; skip `probe` since it's a local test feed).\n"
+                    f"2) Add that new producer's ID into `watchers/missions/{synth_id}.json`'s `config.sources` alongside `{prod_a_id}` "
+                    f"and widen its analysis_goal/relevance_criteria to cover both Linux kernel and systemd server updates.\n"
+                    f"3) Run `validate-graph` and confirm."
+                ),
+            )
+            ok_rewire = self.tg.wait_for(
+                lambda: any(
+                    m.get("kind") == "synthesis"
+                    and str(m.get("id")) == synth_id
+                    and len((m.get("config") or {}).get("sources") or []) >= 2
+                    for m in list_missions(self.missions_dir)
+                )
+                and any(_is_non_approval_topic_msg(m) for m in self.tg.sent_messages[before_rewire:]),
+                timeout=200.0,
+            )
+            missions_after_rewire = list_missions(self.missions_dir)
+            print(
+                f"[QUAL Q5-Stage4 Rewire via Alpha] missions={[(m['id'], m['kind'], (m.get('config') or {}).get('sources', (m.get('config') or {}).get('url'))) for m in missions_after_rewire]}",
+                flush=True,
+            )
+            self.assertTrue(
+                ok_rewire,
+                f"Alpha failed to rewire DAG with Feed B. missions={missions_after_rewire} msgs={self.tg.sent_messages[before_rewire:]}",
+            )
+            validate_graph(missions_after_rewire)
+
+            prod_b_list = [
+                m for m in missions_after_rewire
+                if m.get("kind") == "rss"
+                and m.get("status") == "active"
+                and (m.get("notify") or {}).get("mode") == "ledger_only"
+                and (m.get("config") or {}).get("url") == feed_b_url
+            ]
+            self.assertEqual(len(prod_b_list), 1, f"Expected 1 new active ledger_only producer for Feed B: {missions_after_rewire}")
+            prod_b_id = str(prod_b_list[0]["id"])
+            updated_synth = next(m for m in missions_after_rewire if m["id"] == synth_id)
+            self.assertIn(prod_a_id, updated_synth["config"]["sources"])
+            self.assertIn(prod_b_id, updated_synth["config"]["sources"])
+
+            # 5. Continued Execution Across Rewired DAG (Round 3: Feed B systemd 257 signal flows into synthesis!)
+            before_r3 = len(self.tg.sent_messages)
+            self._run_watcher_tick(mission_id=prod_b_id, force=True)
+            t_r3 = self._run_watcher_tick(mission_id=synth_id, force=True)
+            r3_msgs = [m for m in self.tg.sent_messages[before_r3:] if _is_non_approval_topic_msg(m)]
+            rep_r3 = safe_read_text(report_path(self.reports_dir, synth_id), self.reports_dir) or ""
+            print(
+                f"[QUAL Q5-Stage5 Round3 Rewired] tick={t_r3['results']}\nBrief R3: {r3_msgs[0]['text'] if r3_msgs else '(none)'}",
+                flush=True,
+            )
+            self.assertGreaterEqual(len(r3_msgs), 1, f"Round 3 synthesis did not deliver Feed B update: {t_r3}")
+            combined_r3 = (r3_msgs[0]["text"] + "\n" + rep_r3).lower()
+            self.assertIn("257", combined_r3, f"Rewired synthesis missed Feed B Systemd 257 item:\n{combined_r3}")
+            self.assertIn(b1_url, r3_msgs[0]["text"] + "\n" + rep_r3)
+
+            # 6. Full Deletion via Alpha (synthesis first, then both silent upstream producers)
+            before_del = len(self.tg.sent_messages)
+            self.tg.push_message(
+                chat_id=self.forum_chat_id,
+                chat_type="supergroup",
+                thread_id=plan_tid,
+                text=(
+                    f"We are done with this research! Please permanently delete ALL THREE missions right now "
+                    f"using `python3 -m server.watchers topic delete --id <id>` (delete `{synth_id}` FIRST so it doesn't block "
+                    f"deleting `{prod_a_id}` and `{prod_b_id}`, then delete `{prod_a_id}` and `{prod_b_id}`)."
+                ),
+            )
+            ok_del = self.tg.wait_for(
+                lambda: not mission_path(self.missions_dir, synth_id).exists()
+                and not mission_path(self.missions_dir, prod_a_id).exists()
+                and not mission_path(self.missions_dir, prod_b_id).exists()
+                and any(d["message_thread_id"] == plan_tid for d in self.tg.deleted_topics),
+                timeout=180.0,
+            )
+            remaining = list_missions(self.missions_dir)
+            dm_after_del = [m for m in self.tg.sent_messages[before_del:] if m["chat_id"] == 111 and m["thread_id"] == 0]
+            print(
+                f"[QUAL Q5-Stage6 Delete via Alpha] remaining_missions={[m['id'] for m in remaining]} "
+                f"deleted_topics={self.tg.deleted_topics} dm_confirmations={len(dm_after_del)} total_approvals={len(approvals_seen)}",
+                flush=True,
+            )
+            self.assertTrue(
+                ok_del,
+                f"Alpha failed full deletion. remaining={remaining} deleted_topics={self.tg.deleted_topics} "
+                f"msgs={self.tg.sent_messages[before_del:]}",
+            )
+            self.assertFalse(report_path(self.reports_dir, synth_id).exists())
+            self.assertFalse(report_note_path(self.reports_dir, synth_id).exists())
+            self.assertFalse(hdir.exists())
+            self.assertGreaterEqual(len(approvals_seen), 3, "Expected real Telegram [Approve] gates on Alpha's tool calls")
+            # Wait for real agy to finish generating its closing reply routed to 1:1 DM
+            self.tg.wait_for(
+                lambda: any(m["chat_id"] == 111 and m["thread_id"] == 0 for m in self.tg.sent_messages[before_del:]),
+                timeout=60.0,
+            )
+            self.assertTrue(
+                any(m["chat_id"] == 111 and m["thread_id"] == 0 for m in self.tg.sent_messages[before_del:]),
+                f"Expected closing DM confirmation after in-topic deletion: {self.tg.sent_messages[before_del:]}",
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

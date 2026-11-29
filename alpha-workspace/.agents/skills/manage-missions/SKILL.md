@@ -46,5 +46,5 @@ PYTHONPATH=/home/agy/agy-server python3 -m server.watchers replay <synth_id> --s
      ```bash
      PYTHONPATH=/home/agy/agy-server python3 -m server.watchers topic delete --id <mission_id>
      ```
-  3. If deletion is blocked because active downstream `synthesis` missions subscribe to `<mission_id>`, list those dependents and ask whether to rewire them first or re-run with `--force`.
+  3. If deletion is blocked because active downstream `synthesis` missions subscribe to `<mission_id>`, list those dependents and ask whether to rewire them first or re-run with `--force`. When deleting a whole pipeline (a topic's synthesis mission + its silent upstream producers) from inside that topic, chain the `topic delete` calls in a single command (deleting the synthesis mission first, then the upstreams) so the topic stays alive for approval before closing.
   4. Give a brief confirmation (if deleted from inside the topic itself, your closing reply routes automatically to 1:1 DM).
