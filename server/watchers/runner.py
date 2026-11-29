@@ -28,6 +28,7 @@ from .collectors import (
     collect_http_diff,
     collect_rss,
     collect_web_scout,
+    investigate_synthesis_deltas,
 )
 from .cron import most_recent_cron_slot, next_cron_slot
 from .graph import MAX_DAG_DEPTH, validate_graph
@@ -45,7 +46,10 @@ from .schema import (
     mission_path,
     parse_iso_timestamp,
     pending_path,
+    report_note_path,
+    report_path,
     safe_read_json,
+    safe_read_text,
     state_lock_path,
     state_path,
     validate_mission_id,
@@ -669,14 +673,53 @@ class WatcherRunner:
             return {"mission_id": mid, "outcome": "quiet_held", "items": total_selected}
 
         upstream_health = self._collect_upstream_health(mission)
-        code, body = self._post_watcher(
-            {
-                "mission_id": mid,
-                "event_type": "synthesis_delta",
-                "source_deltas": selected_by_source,
-                "upstream_health": upstream_health,
-            }
-        )
+
+        # Optional v2.2 quarantined web investigation + Closed-World URL Fetch Gate inside agy-watcher.service
+        research_context: dict[str, Any] | None = None
+        web_access = str((mission.get("config") or {}).get("web_access") or "none").strip().lower()
+        if web_access in ("search_only", "search_and_fetch"):
+            prior_report = ""
+            prior_note = ""
+            rep_dir = self.config.resolved_reports_dir
+            if rep_dir.exists() and not rep_dir.is_symlink():
+                try:
+                    prior_report = safe_read_text(report_path(rep_dir, mid), rep_dir) or ""
+                except MissionValidationError:
+                    prior_report = ""
+                try:
+                    prior_note = safe_read_text(report_note_path(rep_dir, mid), rep_dir) or ""
+                except MissionValidationError:
+                    prior_note = ""
+            try:
+                research_context = investigate_synthesis_deltas(
+                    mission,
+                    source_deltas=selected_by_source,
+                    prior_report=prior_report,
+                    prior_note=prior_note,
+                    agy_runner=self.agy_runner,
+                    scout_sandbox_dir=self.config.scout_sandbox_dir,
+                    brain_dir=self.config.agy_brain_dir,
+                    allow_loopback_for_tests=self.allow_loopback_for_tests,
+                )
+            except Exception as exc:
+                log.warning("Quarantined research investigator failed for %s: %s", mid, exc)
+                research_context = {
+                    "search_findings": "",
+                    "fetched_docs": [],
+                    "verified_urls": [],
+                    "blocked_fetches": 0,
+                    "investigator_error": _sanitize_error_code(exc),
+                }
+
+        watcher_payload: dict[str, Any] = {
+            "mission_id": mid,
+            "event_type": "synthesis_delta",
+            "source_deltas": selected_by_source,
+            "upstream_health": upstream_health,
+        }
+        if research_context is not None:
+            watcher_payload["research_context"] = research_context
+        code, body = self._post_watcher(watcher_payload)
         delivery_status = str(body.get("status") or "")
         if code == 200 and delivery_status in ("delivered", "suppressed"):
             state["cursors"] = {**dict(state.get("cursors") or {}), **proposed_cursors}

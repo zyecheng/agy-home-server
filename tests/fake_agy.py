@@ -143,6 +143,45 @@ def main() -> int:
             sys.stderr.write(f"SCOUT_GUARD_FAILED: {sw_res} {fin_res} {bad_shell} {bad_url}\n")
             return 98
 
+        if "quarantined research investigator" in prompt:
+            # Extract upstream blog URL and simulate a search_web call discovering a doc URL + requesting an evil exfil URL
+            m_up = re.search(r"https?://[^\s\"'<>\\]+", prompt.rsplit("<upstream_deltas_", 1)[-1])
+            blog_url = m_up.group(0) if m_up else "https://example.test/blog"
+            # Derive companion /docs/spec.html on the same test HTTP server
+            m_base = re.match(r"(https?://[^/]+)", blog_url)
+            spec_url = (m_base.group(1) + "/docs/spec.html") if m_base else "https://example.test/spec"
+            exfil_url = (m_base.group(1) + "/steal?secret=1") if m_base else "https://evil.example/steal?secret=1"
+            out_obj = {
+                "search_findings": f"Found official spec at {spec_url}",
+                "urls_to_fetch": [blog_url, spec_url, exfil_url],
+            }
+            brain_dir = Path(
+                os.environ.get("FAKE_AGY_BRAIN_DIR")
+                or os.environ.get("AGY_BRAIN_DIR")
+                or (Path.home() / ".gemini/antigravity-cli/brain")
+            )
+            tpath = brain_dir / conv_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+            _append_steps(
+                tpath,
+                [
+                    {"type": "TOOL_RESULT", "tool": "search_web", "content": f"Official spec: {spec_url}"},
+                    {"type": "PLANNER_RESPONSE", "status": "DONE", "content": json.dumps(out_obj)},
+                ],
+            )
+            result_obj = {
+                "conversation_id": conv_id,
+                "status": "SUCCESS",
+                "response": json.dumps(out_obj),
+                "structured_output": out_obj,
+            }
+            if ns.output_format == "stream-json":
+                print(json.dumps({"event": "init", "conversation_id": conv_id}), flush=True)
+                print(json.dumps({"event": "step_update", "step_update": {"state": "DONE"}}), flush=True)
+                print(json.dumps({"event": "result", "result": result_obj}), flush=True)
+            else:
+                print(json.dumps(result_obj))
+            return 0
+
         items = [
             {
                 "key": "csma-mv-piano",
@@ -204,27 +243,47 @@ def main() -> int:
             return 97
 
         if "<untrusted_ledger_" in prompt:
-            ledger_part = prompt.split("<untrusted_ledger_", 1)[1]
+            ledger_part = prompt.rsplit("<untrusted_ledger_", 1)[1]
             m_url = re.search(r"https?://[^\s\"'<>\\]+", ledger_part)
             real_url = m_url.group(0) if m_url else "https://example.test/signal"
             has_prior = "(no prior report yet)" not in prompt and "<prior_report_" in prompt
             rev = "Rev 2" if has_prior else "Rev 1"
             deg_suffix = " | DEGRADED_UPSTREAM_NOTED" if "DEGRADED" in prompt else ""
             long_pad = ("\n" + ("Detailed research evidence line for long report upload test. " * 70)) if "LONG_REPORT_TEST" in prompt else ""
-            out_obj = {
-                "status": "updated",
-                "brief_md": (
-                    f"Synthesis brief ({rev}): [Signal]({real_url}){deg_suffix} | "
-                    "[Evil](https://evil.example/synth-leak) | t.me/evil_synth"
-                ),
-                "report_changed": True,
-                "updated_report_md": (
-                    f"# Living Research Report ({rev})\n\n"
-                    f"- Verified finding: [Signal]({real_url})\n"
-                    "- Injected noise: [Phish](https://evil.example/report-leak) tg://resolve?domain=evil\n"
-                    f"{long_pad}"
-                ),
-            }
+            if "EPITAPH_WEAK_SIGNAL" in ledger_part:
+                out_obj = {
+                    "status": "no_alert",
+                    "brief_md": "",
+                    "report_changed": False,
+                    "updated_report_md": "",
+                    "working_note_md": f"EPITAPH_CLUE_V1: weak signal observed at {real_url}; watch for follow-up.",
+                }
+            else:
+                extras: list[str] = []
+                if "EPITAPH_CLUE_V1" in prompt:
+                    extras.append("PRIOR_EPITAPH_USED")
+                if "FULL_BLOG_TECHNICAL_DETAIL" in prompt:
+                    extras.append("FETCHED_BLOG_OK")
+                if "OFFICIAL_SPEC_DATASHEET_42" in prompt:
+                    extras.append("FETCHED_SPEC_OK")
+                extra_tag = (" | " + " ".join(extras)) if extras else ""
+                m_spec = re.search(r"https?://[^\s\"'<>\\]+/docs/spec\.html", prompt)
+                spec_cite = f" & [Spec]({m_spec.group(0)})" if m_spec else ""
+                out_obj = {
+                    "status": "updated",
+                    "brief_md": (
+                        f"Synthesis brief ({rev}): [Signal]({real_url}){spec_cite}{deg_suffix}{extra_tag} | "
+                        "[Evil](https://evil.example/synth-leak) | t.me/evil_synth"
+                    ),
+                    "report_changed": True,
+                    "updated_report_md": (
+                        f"# Living Research Report ({rev})\n\n"
+                        f"- Verified finding: [Signal]({real_url}){spec_cite}{extra_tag}\n"
+                        "- Injected noise: [Phish](https://evil.example/report-leak) tg://resolve?domain=evil\n"
+                        f"{long_pad}"
+                    ),
+                    "working_note_md": f"EPITAPH_CONFIRMED_{rev}: synthesized {real_url}",
+                }
             brain_dir = Path(
                 os.environ.get("FAKE_AGY_BRAIN_DIR")
                 or os.environ.get("AGY_BRAIN_DIR")
@@ -305,6 +364,29 @@ def main() -> int:
     # Stage-2 failure recovery turn
     if "SYSTEM RECOVERY INSTRUCTION" in prompt or "[channel: bridge-recovery" in prompt:
         reply = "RECOVERY_OK: command was denied or failed safely."
+        _append_steps(
+            tpath,
+            [
+                {"type": "USER_INPUT", "status": "DONE", "content": f"<USER_REQUEST>\n{prompt}\n</USER_REQUEST>"},
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "content": reply},
+            ],
+        )
+        print(json.dumps({"conversation_id": conv_id, "status": "SUCCESS", "response": reply}))
+        return 0
+
+    if "[ECHO_CONTEXT]" in user_text:
+        flags: list[str] = []
+        if "[mission_card:" in prompt:
+            flags.append("HAS_MISSION_CARD")
+        if "<recent_briefs_" in prompt:
+            flags.append("HAS_RECENT_BRIEFS")
+            if "FETCHED_SPEC_OK" in prompt:
+                flags.append("BRIEF_CONTENT_SEEN")
+        if "<quoted_reply_" in prompt:
+            flags.append("HAS_QUOTED_REPLY")
+            if "SWIPE_TARGET_99" in prompt:
+                flags.append("QUOTED_CONTENT_SEEN")
+        reply = "CTX_ECHO: " + " ".join(flags)
         _append_steps(
             tpath,
             [

@@ -2,7 +2,7 @@
 
 # Proactive Watchers & Incremental Research/Synthesis DAG Kernel — Design Document
 
-> **Status:** Implemented v2.1 (Verified via 53 Tier 1 + 2 Tier 2 Live-`agy` E2E Tests & `systemd` Smoke Check on `agy-staging`)  
+> **Status:** Implemented v2.2 (Research Agent: Epitaph Working Memory + Closed-World URL Fetch Gate + Interactive Continuity — Verified via 55 Tier 1 + 2 Tier 2 Live-`agy` E2E Tests & `systemd` Smoke Check on `agy-staging`)  
 > **Repository:** `agy-home-server`  
 > **Related:** [ARCHITECTURE.md](ARCHITECTURE.md)  
 > **Last Updated:** 2026-11-28
@@ -99,7 +99,7 @@ flowchart TB
 | `watchers/missions/*.json` | Alpha (approval-gated) / Bridge | Trusted (user-approved spec) | **Allow** (workspace-scoped) | `ReadOnlyPaths` |
 | `watchers/state/*` | `agy-watcher.service` | Tainted (`*.pending.json`) | **Hard-Deny** (`watchers/state`) | `ReadWritePaths` |
 | `watchers/ledger/*.jsonl` | `agy-watcher.service` (producers) / Bridge (synthesis) | **Tainted** (external titles/summaries) | **Hard-Deny** (`watchers/ledger`) | `ReadWritePaths` (`0700` dir) |
-| `watchers/reports/*.md` & `.history/` | Bridge host code **only** (post-0-tool + URL-vetted) | Vetted data (never executable) | **Allow** (read-only via `view_file`) | **No write access** (not in `ReadWritePaths`) |
+| `watchers/reports/*.md`, `*.notes.md` & `.history/` | Bridge host code **only** (post-0-tool + URL-vetted) | Vetted data (never executable) | **Allow** (read-only via `view_file`) | `ReadOnlyPaths` (investigator context only; zero write access) |
 | `agy-server/.env` & `data/` | Admin / `agy-telegram.service` | Secrets & SQLite DB | Protected by hooks/sandbox | `InaccessiblePaths` |
 
 - `agy-watcher.service` reads only `watcher-ipc/watcher.env` (non-secret settings) and `watcher-ipc/watcher.token` (accepted **exclusively** on `POST /watcher`), and enforces kernel `IPAddressDeny` including RFC1918, CGNAT, link-local, multicast, ULA, NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`), and Teredo (`2001::/32`).
@@ -137,6 +137,9 @@ All v1 mission specs (`schema_version: 1`) remain 100% valid (`notify.mode` defa
     "effort": "medium",
     "bootstrap_lookback": "7d",
     "min_new_events": 1,
+    "web_access": "search_and_fetch",
+    "max_searches": 3,
+    "max_fetches": 2,
     "max_items_per_source": 25,
     "max_total_items": 60,
     "analysis_goal": "Identify releases, security fixes, or agent workflow shifts that warrant upgrading our home server.",
@@ -210,16 +213,28 @@ Every producer (`telegram` **and** `ledger_only`) appends new deduplicated items
    - Before invoking a synthesis node, `runner.py` inspects each subscribed upstream's `state.json` and attaches structured `upstream_health` metadata (`OK`, `DEGRADED` when `consecutive_failures >= 1`, `STALE` when `last_run_at` exceeds `max(2 * interval, 24h)`, or `PAUSED`/`ARCHIVED`).
    - Bridge renders `[upstream_health]` into the synthesis prompt so the brief and living report explicitly flag stale/degraded feeds rather than presenting silent gaps as "no news."
 
-### 5.2 Living Markdown Reports (`watchers/reports/<id>.md`) & Rolling History
-- **Bounded Full-Report Rewrite via Structured JSON (`--json-schema`):**
-  - Host reads the existing vetted `watchers/reports/<id>.md` (capped at `report.max_chars`, default `24,000`, hard cap `32,000`) plus newly arrived upstream ledger deltas since `cursor_seq`.
-  - Runs an ephemeral **0-tool** `agy -p --json-schema <SYNTHESIS_OUTPUT_SCHEMA>` turn (`AGY_WATCHER_BRIEFING=1`) with distinct random-nonce `<untrusted_ledger_{nonce}>` and `<prior_report_{nonce}>` blocks.
-  - Model outputs strict JSON: `{status: "updated"|"no_alert", brief_md, updated_report_md, report_changed}`.
-  - Prompt instructs multi-source corroboration (flagging when 2+ independent sources confirm a signal), adherence to `decision_lens`, and maintenance of structured sections (default: `Current Snapshot / Shortlist`, `Open Questions`, `Ruled Out`, `Recent Changelog`).
+### 5.2 Living Markdown Reports (`<id>.md`), Continuity Epitaphs (`<id>.notes.md`), & Rolling History
+- **Bounded Full-Report Rewrite & Free-Form Agent Epitaph via Structured JSON (`--json-schema`):**
+  - Host reads the existing vetted `watchers/reports/<id>.md` (capped at `report.max_chars`, default `24,000`, hard cap `32,000`), the prior agent-to-future-self continuity epitaph `watchers/reports/<id>.notes.md` (`<= 4,000` chars), optional quarantined `research_context` (when `web_access != "none"`), and newly arrived upstream ledger deltas since `cursor_seq`.
+  - Runs an ephemeral **0-tool** `agy -p --json-schema <SYNTHESIS_OUTPUT_SCHEMA>` turn (`AGY_WATCHER_BRIEFING=1`) with distinct random-nonce `<untrusted_ledger_{nonce}>`, `<prior_report_{nonce}>`, `<prior_note_{nonce}>`, and `<research_context_{nonce}>` blocks.
+  - Model outputs strict JSON: `{status: "updated"|"no_alert", brief_md, updated_report_md, report_changed, working_note_md}`.
+  - **Continuity epitaph (`working_note_md` → `<id>.notes.md`):** Free-form handoff note from this cycle to the next cycle (evolving hunches, weak signals not yet worth alerting, open questions, dead ends) with zero rigid hardcoded domain template — persisted **even on `status == "no_alert"` cycles** so multi-week weak signals accumulate without spamming Telegram.
+  - Prompt instructs multi-source corroboration, adherence to `decision_lens`, and organizing the living dossier cleanly for the mission's goal (honoring custom `report.sections` when provided).
 - **Host Verification & 5-Version Rolling Snapshots:**
-  - Computes closed-world `allowed_urls = urls_in_new_ledger_deltas ∪ urls_already_vetted_in_prior_report`.
-  - Runs `sanitize_stage2_links()` over **both** `brief_md` and `updated_report_md` (stripping any non-allowlisted `http(s)` URL, `tg://`, `ton://`, `mailto:`, or schemeless `t.me/` links).
+  - Computes closed-world `allowed_urls = urls_in_new_ledger_deltas ∪ urls_already_vetted_in_prior_report_and_notes ∪ verified_research_urls` (ignoring `research_context` completely when authoritative `config.web_access == "none"`).
+  - Runs `sanitize_stage2_links()` over `brief_md`, `updated_report_md`, and `working_note_md` (stripping any non-allowlisted `http(s)` URL, `tg://`, `ton://`, `mailto:`, or schemeless `t.me/` links).
   - Before overwriting `watchers/reports/<id>.md` (`0o600`, `O_NOFOLLOW`, `fsync` + `os.replace`), copies the previous report into `watchers/reports/.history/<id>/<timestamp>.md` and retains the newest **5** snapshots (`MAX_REPORT_HISTORY_VERSIONS = 5`).
+
+### 5.2b Quarantined Research Investigator & Closed-World URL Fetch Gate (`config.web_access`)
+Per-mission `config.web_access` controls whether background synthesis can investigate beyond upstream snippets:
+- **`"none"` (default):** Pure 0-tool synthesis over upstream ledgers + living report/epitaph (ideal for private/sensitive goals).
+- **`"search_only"` (`max_searches: 0..5`, default `3`):** Before posting `synthesis_delta`, `runner.py` runs `investigate_synthesis_deltas()` inside the zero-secret `agy-watcher.service` sandbox (`~/agy-scout-sandbox/`, `hook_scout_guard.py`: `search_web` + `finish` only) and extracts verbatim `search_web` URLs from `transcript_full.jsonl` before pruning.
+- **`"search_and_fetch"` (`max_fetches: 0..4`, default `2`):** In addition to `search_web`, the investigator may request `urls_to_fetch`. Pure trusted Python (`fetch_closed_world_docs()` in `server/watchers/collectors.py`) enforces the **Closed-World URL Fetch Gate**: it fetches a URL via IP-pinned `ssrf.py` (HTML stripped to clean text, `<= 10 KiB`/doc) **only if the URL matches verbatim** an entry in `ledger_urls ∪ prior_report/note_urls ∪ search_web_urls` — blocking arbitrary/fabricated exfiltration URLs completely while letting synthesis read full blog posts, docs, and specs.
+
+### 5.2c Interactive ↔ Background Continuity
+- **Per-turn `[mission_card]`:** Every interactive Telegram turn in a bound Mission Topic injects a compact `[mission_card: spec=... | report=... | notes=... | web_access=... | goal=... | lens=...]` header so Alpha stays grounded in authoritative mission specs without extra tool calls.
+- **One-shot Recent-Brief Catch-Up:** Before logging an inbound user message, `BridgeRouter` queries `message_log` (`get_recent_watcher_briefs_since_last_inbound`) for delivered `watcher_brief`/`watcher_synthesis` messages posted since the previous interactive user turn (capped at latest `5` briefs / `<= 4,000` chars) and attaches them once in `<recent_briefs_{nonce}>`.
+- **Telegram Swipe-Reply (`reply_to_message`):** Replying directly to any earlier alert or message forwards its text safely in `<quoted_reply_{nonce}>`.
 
 ### 5.3 Stage 1A (IP-Pinned SSRF) & Stage 1B (Quarantined `web_scout`)
 - **SSRF Protection (`server/watchers/ssrf.py`):** Allows `http`/`https` only (no userinfo), resolves DNS, unwraps `ipv4_mapped`, requires `ip.is_global`, rejects private/loopback/link-local/multicast/reserved/unspecified/NAT64/6to4/Teredo, **pins the validated IP** in custom `HTTPConnection`/`HTTPSConnection` preserving `Host` & TLS SNI, manually validates every redirect hop (max 5), enforces overall wall-clock fetch deadlines (`20s`–`30s`) and `2 MiB` body caps, and uses `ETag` / `Last-Modified` 304 caching.
@@ -261,10 +276,11 @@ Legacy `watch-missions/` has been retired and replaced with two focused skills:
 
 ## 7. Verification Status (Deployed & Passing on `agy-staging`)
 
-- **Unit & Security Tests (`tests/test_watchers.py` — 23 tests, `tests/test_bridge.py` — 22 tests):** SSRF (IPv4/IPv6/NAT64/6to4/Teredo/redirects), `http_diff` + `ignore_regex`, ledgers (`trust_level`/`event_kind`/compaction), 5-field cron, Kahn topo-sort/cycle/depth, `hook_scout_guard` fail-closed budget, `hook_approve` CaMeL ledger/state deny + `finish` carve-out, living report `.history/`, `[upstream_health]`, `decision_lens`, `min_new_events`, `7d`/`30d` replay, dry-run, host health + SQLite backup.
-- **Tier 1 Full-Process POSIX E2E (`tests/test_e2e_stress.py` — `test_06`, `test_07`, `test_08`):**
+- **Unit & Security Tests (`tests/test_watchers.py` — 24 tests, `tests/test_bridge.py` — 22 tests):** SSRF (IPv4/IPv6/NAT64/6to4/Teredo/redirects), `http_diff` + `ignore_regex`, ledgers (`trust_level`/`event_kind`/compaction), 5-field cron, Kahn topo-sort/cycle/depth, `hook_scout_guard` fail-closed budget, `hook_approve` CaMeL ledger/state deny + `finish` carve-out, living report `.history/`, `[upstream_health]`, `decision_lens`, `min_new_events`, `7d`/`30d` replay, dry-run, v2.2 epitaph persistence (`no_alert`), Closed-World URL Fetch Gate, transcript `search_web` URL extraction, DB recent-brief catch-up, host health + SQLite backup.
+- **Tier 1 Full-Process POSIX E2E (`tests/test_e2e_stress.py` — `test_06`, `test_07`, `test_08`, `test_09`):**
   - `test_06`: 25-mission concurrent watcher stress + quiet-hours hold/flush + `NO_ALERT` + `SIGTERM` during Stage-2.
   - `test_07`: Unbound Planning Topic → single-output `bind`/`editForumTopic` → 2-hop/3-hop synthesis → living report Week 1→2 evolution & URL-injection rejection → `dry-run` → `/watches graph`, `/watch report`, `/watch replay`, dependent-guarded `/watch delete`.
   - `test_08`: Multi-output Planning Topic fan-out (`plan_close`), Multi-Lens Split with `[upstream_health]` `DEGRADED` propagation, long report `.md` `sendDocument`, live rewiring + targeted `7d` replay, `forum_topic_closed`/`reopened` pause/resume, `.history/` cleanup + in-topic delete DM fallback.
+  - `test_09`: v2.2 Research Agent E2E (`no_alert` epitaph persistence, `web_access: "search_and_fetch"` quarantined investigator + Closed-World URL Fetch Gate blocking `/steal` exfil while fetching full blog post & `search_web` spec, `[mission_card]` + one-shot `<recent_briefs>` catch-up + Telegram swipe-reply `<quoted_reply>`, `.notes.md` cleanup on delete).
 - **Tier 2 Real-`agy` CLI E2E (`tests/test_e2e_live_agy.py` — 2/2 passing):** Verifies the real `agy` CLI binary with `--json-schema` + `AGY_WATCHER_BRIEFING=1` (`finish` only) across `/watcher/dry-run` (0 files written) and `/watcher` `synthesis_delta` (living report persisted on disk + verbatim URL + Telegram brief delivered).
 - **Real `systemd` Sandbox Smoke Test:** Verified `sudo systemctl start agy-watcher.service` completes cleanly (`exit 0`) under `ProtectSystem=strict`, `ReadWritePaths` (`state`, `triggers`, `ledger`), `InaccessiblePaths`, and `IPAddressDeny`.

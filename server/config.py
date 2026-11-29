@@ -228,6 +228,7 @@ class WatcherRuntimeConfig:
     state_dir: Path
     triggers_dir: Path
     ledger_dir: Path | None = None
+    reports_dir: Path | None = None
     max_concurrent_fast: int = 4
     max_concurrent_scouts: int = 2
 
@@ -236,6 +237,12 @@ class WatcherRuntimeConfig:
         if self.ledger_dir is not None:
             return self.ledger_dir
         return self.state_dir.parent / "ledger"
+
+    @property
+    def resolved_reports_dir(self) -> Path:
+        if self.reports_dir is not None:
+            return self.reports_dir
+        return self.state_dir.parent / "reports"
 
     @classmethod
     def from_env(
@@ -268,6 +275,7 @@ class WatcherRuntimeConfig:
         state_dir = Path(get("WATCHER_STATE_DIR", str(alpha_ws / "watchers" / "state")))
         triggers_dir = Path(get("WATCHER_TRIGGERS_DIR", str(alpha_ws / "watchers" / "triggers")))
         ledger_dir = Path(get("WATCHER_LEDGER_DIR", str(alpha_ws / "watchers" / "ledger")))
+        reports_dir = Path(get("WATCHER_REPORTS_DIR", str(alpha_ws / "watchers" / "reports")))
         max_concurrent_fast = max(
             1, min(16, _parse_int(get("WATCHER_MAX_CONCURRENT_FAST", "4"), 4))
         )
@@ -295,6 +303,7 @@ class WatcherRuntimeConfig:
             state_dir=state_dir,
             triggers_dir=triggers_dir,
             ledger_dir=ledger_dir,
+            reports_dir=reports_dir,
             max_concurrent_fast=max_concurrent_fast,
             max_concurrent_scouts=max_concurrent_scouts,
         )
@@ -412,6 +421,7 @@ class BridgeConfig:
             f"WATCHER_STATE_DIR={self.watcher_state_dir}",
             f"WATCHER_TRIGGERS_DIR={self.watcher_triggers_dir}",
             f"WATCHER_LEDGER_DIR={self.watcher_ledger_dir}",
+            f"WATCHER_REPORTS_DIR={self.watcher_reports_dir}",
         ]
         _write_0600_atomic(self.watcher_env_path, "\n".join(lines) + "\n")
         return self.watcher_env_path

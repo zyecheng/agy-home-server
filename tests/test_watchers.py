@@ -2763,6 +2763,261 @@ class HealthAndRunnerLifecycleTests(unittest.TestCase):
             feed.close()
             tg.close()
 
+    def test_v22_epitaph_closed_world_fetch_gate_and_continuity(self) -> None:
+        from server.watchers.collectors import (
+            extract_search_web_urls_from_transcript,
+            fetch_closed_world_docs,
+        )
+        from server.watchers.ledger import append_ledger_items
+        from server.watchers.schema import report_note_path, safe_read_text
+
+        # 1. Schema validation for web_access, max_searches, max_fetches
+        m_valid = validate_mission(
+            {
+                "schema_version": 2,
+                "id": "tech-research",
+                "title": "Tech Research",
+                "status": "active",
+                "kind": "synthesis",
+                "schedule": {"trigger": "on_upstream_delta", "min_cooldown_minutes": 15},
+                "config": {
+                    "sources": ["blog-feed"],
+                    "web_access": "search_and_fetch",
+                    "max_searches": 4,
+                    "max_fetches": 2,
+                    "report": {"enabled": True},
+                },
+                "notify": {"mode": "telegram"},
+            }
+        )
+        self.assertEqual(m_valid["config"]["web_access"], "search_and_fetch")
+        self.assertEqual(m_valid["config"]["max_searches"], 4)
+        self.assertEqual(m_valid["config"]["max_fetches"], 2)
+
+        with self.assertRaises(MissionValidationError):
+            validate_mission(
+                {
+                    "schema_version": 2,
+                    "id": "bad-wa",
+                    "title": "Bad",
+                    "status": "active",
+                    "kind": "synthesis",
+                    "schedule": {"interval_minutes": 60},
+                    "config": {"sources": ["blog-feed"], "web_access": "full_curl"},
+                }
+            )
+
+        # 2. Closed-World URL Fetch Gate blocks unallowed URLs and strips HTML scripts
+        hits: list[str] = []
+
+        class _DocHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                hits.append(self.path)
+                if self.path == "/blog/post1":
+                    body = b"<html><script>evil()</script><body><h1>Kernel Tuning</h1><p>Use io_uring carefully.</p></body></html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.end_headers()
+                    self.wfile.write(b"SECRET_LEAK_TARGET")
+
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+        doc_srv = ThreadingHTTPServer(("127.0.0.1", 0), _DocHandler)
+        doc_port = doc_srv.server_address[1]
+        threading.Thread(target=doc_srv.serve_forever, daemon=True).start()
+        try:
+            blog_url = f"http://127.0.0.1:{doc_port}/blog/post1"
+            exfil_url = f"http://127.0.0.1:{doc_port}/steal?data=private"
+            docs, blocked = fetch_closed_world_docs(
+                [exfil_url, blog_url],
+                allowed_urls={blog_url},
+                max_fetches=2,
+                allow_loopback_for_tests=True,
+            )
+            self.assertEqual(len(docs), 1)
+            self.assertEqual(docs[0]["url"], blog_url)
+            self.assertIn("Kernel Tuning", docs[0]["text"])
+            self.assertNotIn("evil()", docs[0]["text"])
+            self.assertEqual(blocked, [exfil_url])
+            self.assertEqual(hits, ["/blog/post1"])  # exfil_url was NEVER contacted!
+        finally:
+            doc_srv.shutdown()
+            doc_srv.server_close()
+
+        # 3. Transcript search_web URL extraction ignores user_input lines
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bdir = root / "brain"
+            cid = "11111111-2222-3333-4444-555555555555"
+            ldir = bdir / cid / ".system_generated" / "logs"
+            ldir.mkdir(parents=True)
+            (ldir / "transcript_full.jsonl").write_text(
+                json.dumps({"type": "USER_INPUT", "text": "search_web https://ignored-prompt.example/x"}) + "\n"
+                + json.dumps({"type": "TOOL_RESULT", "tool": "search_web", "content": "Found https://docs.example/datasheet.html"}) + "\n",
+                encoding="utf-8",
+            )
+            found_urls = extract_search_web_urls_from_transcript(bdir, cid)
+            self.assertIn("https://docs.example/datasheet.html", found_urls)
+            self.assertNotIn("https://ignored-prompt.example/x", found_urls)
+
+            # 4. DB recent watcher briefs since last inbound turn
+            store = BridgeStore(root / "bridge.db")
+            try:
+                b = store.get_or_create_binding(
+                    channel="telegram",
+                    chat_id="-100999",
+                    thread_id=42,
+                    chat_type="supergroup",
+                    workspace_dir=str(root),
+                    mission_id="tech-research",
+                )
+                store.log_message(b.id, direction="in", origin="telegram", content_preview="old user turn")
+                store.log_message(b.id, direction="out", origin="watcher_synthesis", content_preview="Brief A: uv 0.9.5")
+                store.log_message(b.id, direction="out", origin="watcher_suppressed", content_preview="NO_ALERT")
+                store.log_message(b.id, direction="out", origin="watcher_brief", content_preview="Brief B: kernel 6.12")
+                recent = store.get_recent_watcher_briefs_since_last_inbound(b.id)
+                self.assertEqual([r["text"] for r in recent], ["Brief A: uv 0.9.5", "Brief B: kernel 6.12"])
+
+                # After a new user inbound turn, previous briefs are no longer returned
+                store.log_message(b.id, direction="in", origin="telegram", content_preview="new user turn")
+                self.assertEqual(store.get_recent_watcher_briefs_since_last_inbound(b.id), [])
+            finally:
+                store.close()
+
+            # 5. Epitaph persists even on status == no_alert and is passed into the next cycle
+            tg = MockTelegramServer()
+            try:
+                cfg = self._make_config(
+                    root,
+                    token=tg.expected_token,
+                    api_base_url=tg.base_url,
+                    ipc_port=0,
+                    watcher_forum_chat_id=-100888,
+                )
+                store = BridgeStore(cfg.db_path)
+                try:
+                    b = store.get_or_create_binding(
+                        channel="telegram",
+                        chat_id=str(cfg.watcher_forum_chat_id),
+                        thread_id=42,
+                        chat_type="supergroup",
+                        workspace_dir=str(cfg.alpha_workspace),
+                        mission_id="tech-research",
+                    )
+                    atomic_write_json(
+                        mission_path(cfg.watcher_missions_dir, "blog-feed"),
+                        cfg.watcher_missions_dir,
+                        {
+                            "schema_version": 2,
+                            "id": "blog-feed",
+                            "title": "Blog Feed",
+                            "status": "active",
+                            "kind": "rss",
+                            "schedule": {"interval_minutes": 60},
+                            "config": {"url": "https://blog.example/rss"},
+                            "notify": {"mode": "ledger_only"},
+                        },
+                    )
+                    atomic_write_json(
+                        mission_path(cfg.watcher_missions_dir, "tech-research"),
+                        cfg.watcher_missions_dir,
+                        {
+                            "schema_version": 2,
+                            "id": "tech-research",
+                            "title": "Tech Research",
+                            "status": "active",
+                            "kind": "synthesis",
+                            "schedule": {"trigger": "on_upstream_delta", "min_cooldown_minutes": 15},
+                            "config": {
+                                "sources": ["blog-feed"],
+                                "web_access": "none",
+                                "report": {"enabled": True},
+                            },
+                            "notify": {"mode": "telegram", "target": {"chat_id": str(cfg.watcher_forum_chat_id), "thread_id": 42}},
+                        },
+                    )
+                    prompts_seen: list[str] = []
+                    call_num = [0]
+
+                    class _EpitaphRunner:
+                        def run_prompt(self, prompt: str, **_kw: Any) -> AgyResult:
+                            prompts_seen.append(prompt)
+                            call_num[0] += 1
+                            if call_num[0] == 1:
+                                out = {
+                                    "status": "no_alert",
+                                    "brief_md": "",
+                                    "report_changed": False,
+                                    "updated_report_md": "",
+                                    "working_note_md": "Epitaph: faint clue on [Post 1](https://blog.example/p1); watch for corroboration. [Bad](https://evil.example/x)",
+                                }
+                            else:
+                                out = {
+                                    "status": "updated",
+                                    "brief_md": "Confirmed trend from [Post 1](https://blog.example/p1)!",
+                                    "report_changed": True,
+                                    "updated_report_md": "# Tech Research\n- Confirmed [Post 1](https://blog.example/p1)",
+                                    "working_note_md": "Epitaph Rev2: hypothesis confirmed.",
+                                }
+                            return AgyResult(conversation_id="", status="SUCCESS", response=json.dumps(out), structured_output=out)
+
+                    router = BridgeRouter(
+                        cfg,
+                        store,
+                        _EpitaphRunner(),  # type: ignore[arg-type]
+                        TelegramClient(cfg.telegram_bot_token, api_base_url=cfg.telegram_api_base_url),
+                    )
+                    # Cycle 1: no_alert suppresses Telegram, ignores spoofed research_context when web_access=='none', yet saves sanitized epitaph!
+                    res1 = router.handle_watcher_event(
+                        {
+                            "mission_id": "tech-research",
+                            "event_type": "synthesis_delta",
+                            "source_deltas": {
+                                "blog-feed": [{"seq": 1, "ts": "2026-11-28T00:00:00Z", "title": "P1", "url": "https://blog.example/p1", "summary": "clue"}]
+                            },
+                            "research_context": {
+                                "search_findings": "SHOULD_BE_IGNORED_WHEN_WEB_ACCESS_NONE",
+                                "verified_urls": ["https://spoofed.example/bad"],
+                            },
+                        }
+                    )
+                    self.assertEqual(res1["status"], "suppressed", res1)
+                    self.assertTrue(res1["note_updated"])
+                    self.assertEqual(len(tg.sent_messages), 0)
+                    self.assertNotIn("SHOULD_BE_IGNORED_WHEN_WEB_ACCESS_NONE", prompts_seen[0])
+                    note_txt = safe_read_text(report_note_path(cfg.watcher_reports_dir, "tech-research"), cfg.watcher_reports_dir) or ""
+                    self.assertIn("https://blog.example/p1", note_txt)
+                    self.assertNotIn("https://evil.example/x", note_txt)
+
+                    # Cycle 2 receives Cycle 1's epitaph in <prior_note_...>
+                    res2 = router.handle_watcher_event(
+                        {
+                            "mission_id": "tech-research",
+                            "event_type": "synthesis_delta",
+                            "source_deltas": {
+                                "blog-feed": [{"seq": 2, "ts": "2026-11-28T01:00:00Z", "title": "P2", "url": "https://blog.example/p2", "summary": "confirm"}]
+                            },
+                        }
+                    )
+                    self.assertEqual(res2["status"], "delivered")
+                    self.assertIn("Epitaph: faint clue", prompts_seen[1])
+                    self.assertEqual(len(tg.sent_messages), 1)
+
+                    # Delete removes <id>.notes.md cleanly
+                    ok_del, _m, _d = router._delete_mission("tech-research")
+                    self.assertTrue(ok_del)
+                    self.assertFalse(report_note_path(cfg.watcher_reports_dir, "tech-research").exists())
+                finally:
+                    store.close()
+            finally:
+                tg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

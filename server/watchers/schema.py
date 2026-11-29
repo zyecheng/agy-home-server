@@ -35,6 +35,7 @@ VALID_EFFORTS = ("low", "medium", "high")
 VALID_ENTITY_OUTCOMES = ("delivered", "suppressed")
 VALID_TRUST_LEVELS = ("untrusted_external", "trusted_user")
 VALID_EVENT_KINDS = ("item", "synthesis_summary", "action_result")
+VALID_WEB_ACCESS_MODES = ("none", "search_only", "search_and_fetch")
 DEFAULT_REPORT_SECTIONS = (
     "Current Snapshot / Shortlist",
     "Open Questions",
@@ -42,6 +43,9 @@ DEFAULT_REPORT_SECTIONS = (
     "Recent Changelog",
 )
 MAX_REPORT_HISTORY_VERSIONS = 5
+MAX_WORKING_NOTE_CHARS = 4_000
+MAX_SYNTHESIS_SEARCHES_CAP = 5
+MAX_SYNTHESIS_FETCHES_CAP = 4
 EFFORT_IDLE_TIMEOUTS: dict[str, int] = {"low": 120, "medium": 180, "high": 240}
 DEFAULT_MAX_SEARCHES = 5
 MAX_SEARCHES_CAP = 15
@@ -176,6 +180,12 @@ def report_path(reports_dir: Path, mission_id: str) -> Path:
 def report_prev_path(reports_dir: Path, mission_id: str) -> Path:
     mid = validate_mission_id(mission_id)
     return _ensure_contained_path(reports_dir, f"{mid}.prev.md")
+
+
+def report_note_path(reports_dir: Path, mission_id: str) -> Path:
+    """Return contained path for a synthesis mission's agent-to-future-self epitaph (`<id>.notes.md`)."""
+    mid = validate_mission_id(mission_id)
+    return _ensure_contained_path(reports_dir, f"{mid}.notes.md")
 
 
 def report_history_dir(reports_dir: Path, mission_id: str) -> Path:
@@ -586,6 +596,47 @@ def validate_mission(
             cfg["decision_lens"] = str(cfg.get("decision_lens") or "").strip()[:400]
             cfg["analysis_goal"] = str(cfg.get("analysis_goal") or "").strip()[:1000]
             cfg["emit_to_ledger"] = bool(cfg.get("emit_to_ledger", True))
+
+            web_access = str(cfg.get("web_access") or "none").strip().lower()
+            if web_access not in VALID_WEB_ACCESS_MODES:
+                raise MissionValidationError(
+                    f"synthesis config.web_access {web_access!r} must be one of {VALID_WEB_ACCESS_MODES}"
+                )
+            cfg["web_access"] = web_access
+
+            default_syn_searches = 0 if web_access == "none" else 3
+            raw_syn_searches = cfg.get("max_searches")
+            if raw_syn_searches is None:
+                syn_searches = default_syn_searches
+            elif isinstance(raw_syn_searches, bool):
+                raise MissionValidationError("synthesis config.max_searches must be an integer")
+            else:
+                try:
+                    syn_searches = int(raw_syn_searches)
+                except (TypeError, ValueError) as exc:
+                    raise MissionValidationError("synthesis config.max_searches must be an integer") from exc
+                if not (0 <= syn_searches <= MAX_SYNTHESIS_SEARCHES_CAP):
+                    raise MissionValidationError(
+                        f"synthesis config.max_searches ({syn_searches}) must be between 0 and {MAX_SYNTHESIS_SEARCHES_CAP}"
+                    )
+            cfg["max_searches"] = 0 if web_access == "none" else syn_searches
+
+            default_syn_fetches = 2 if web_access == "search_and_fetch" else 0
+            raw_syn_fetches = cfg.get("max_fetches")
+            if raw_syn_fetches is None:
+                syn_fetches = default_syn_fetches
+            elif isinstance(raw_syn_fetches, bool):
+                raise MissionValidationError("synthesis config.max_fetches must be an integer")
+            else:
+                try:
+                    syn_fetches = int(raw_syn_fetches)
+                except (TypeError, ValueError) as exc:
+                    raise MissionValidationError("synthesis config.max_fetches must be an integer") from exc
+                if not (0 <= syn_fetches <= MAX_SYNTHESIS_FETCHES_CAP):
+                    raise MissionValidationError(
+                        f"synthesis config.max_fetches ({syn_fetches}) must be between 0 and {MAX_SYNTHESIS_FETCHES_CAP}"
+                    )
+            cfg["max_fetches"] = syn_fetches if web_access == "search_and_fetch" else 0
 
             rep = cfg.get("report")
             if rep is None:

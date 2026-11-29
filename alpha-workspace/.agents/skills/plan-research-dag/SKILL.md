@@ -30,7 +30,7 @@ When the user asks in **1:1 DM** to start monitoring, researching, or synthesizi
    - **Living Dossier:** producers/scouts → 1 `synthesis` with `config.report.enabled: true` (`watchers/reports/<id>.md`).
    - **Multi-Lens Split:** 1 shared `ledger_only` producer → 2+ `synthesis` missions with distinct `config.decision_lens` (role + decision question) & topics.
    - **Signal → Personal Impact:** release/policy feeds → `on_upstream_delta` synthesis (optional `config.min_new_events`) evaluated against user constraints.
-   *(Silent producers set `notify.mode: "ledger_only"`, `notify.target: null` — they need NO Telegram Topic. Synthesis nodes can set `config.bootstrap_lookback` to `10`, `"7d"`, `"30d"`, `"all"`, or `0`.)*
+   *(Silent producers set `notify.mode: "ledger_only"`, `notify.target: null` — they need NO Telegram Topic. Synthesis nodes can set `config.bootstrap_lookback` to `10`, `"7d"`, `"30d"`, `"all"`, or `0`, and `config.web_access` to `"none"` [strict 0-tool for private/sensitive goals], `"search_only"` [sandboxed `search_web`, `max_searches` 1..5], or `"search_and_fetch"` [adds Closed-World URL fetching of full blog posts/docs, `max_fetches` 1..4].)*
 4. **Optional 1-shot dry-run preview:** For a `synthesis` mission over existing ledgers, write the `scoping` spec and preview before activating (0 cursor/report mutations):
    ```bash
    PYTHONPATH=/home/agy/agy-server python3 -m server.watchers dry-run <synth_id> --thread-id <tid>

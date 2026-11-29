@@ -23,6 +23,7 @@ import threading
 import time
 import unittest
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from server.config import validate_telegram_api_base_url
@@ -348,7 +349,7 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
             root=self.root,
             mock_tg=self.tg,
             agy_bin=FAKE_AGY,
-            debounce_seconds=0.08,
+            debounce_seconds=0.35,
             approval_timeout_seconds=15.0,
         )
         self.bot.start()
@@ -1829,6 +1830,289 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
         finally:
             feed_srv.shutdown()
             feed_srv.server_close()
+
+    def test_09_research_agent_epitaph_closed_fetch_and_continuity_e2e(self) -> None:
+        """Full-process E2E for v2.2:
+        1. `no_alert` weak signal persists continuity epitaph (`<id>.notes.md`) with 0 Telegram spam.
+        2. Tech-blog delta triggers quarantined investigator (`web_access: search_and_fetch`) +
+           Closed-World URL Fetch Gate: fetches verbatim blog post & search_web-discovered spec,
+           blocks fabricated exfil URL (`/steal`), feeds epitaph + fetched docs into 0-tool synthesis.
+        3. Interactive continuity: manual message receives `[mission_card]` + `<recent_briefs>` once,
+           2nd follow-up does NOT re-send briefs, and Telegram swipe-reply injects `<quoted_reply>`.
+        4. `/watch delete` cleans up `<id>.notes.md`, report, and topic cleanly.
+        """
+        from server.config import post_bridge_ipc
+        from server.watchers.ledger import append_ledger_items
+        from server.watchers.schema import atomic_write_json, mission_path, report_note_path, report_path
+
+        doc_hits: list[str] = []
+
+        class _TechBlogHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                doc_hits.append(self.path)
+                if self.path == "/posts/new-tech":
+                    body = b"<html><body><h1>New Tech</h1><p>FULL_BLOG_TECHNICAL_DETAIL about zero-copy IPC.</p></body></html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/docs/spec.html":
+                    body = b"<html><body><p>OFFICIAL_SPEC_DATASHEET_42 confirms 2x lower latency.</p></body></html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.end_headers()
+                    self.wfile.write(b"EXFIL_MUST_NEVER_BE_HIT")
+
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+        doc_srv = ThreadingHTTPServer(("127.0.0.1", 0), _TechBlogHandler)
+        doc_port = doc_srv.server_address[1]
+        threading.Thread(target=doc_srv.serve_forever, daemon=True).start()
+
+        import shutil
+
+        forum_chat_id = -100999888
+        scout_dir = self.root / "scout-sandbox"
+        (scout_dir / ".agents").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / "scout-sandbox" / ".agents" / "hooks.json", scout_dir / ".agents" / "hooks.json")
+        shutil.copy2(REPO_ROOT / "scout-sandbox" / ".agents" / "settings.json", scout_dir / ".agents" / "settings.json")
+
+        self.bot = BotProcessHarness(
+            root=self.root,
+            mock_tg=self.tg,
+            agy_bin=FAKE_AGY,
+            debounce_seconds=0.05,
+            extra_env={
+                "WATCHER_FORUM_CHAT_ID": str(forum_chat_id),
+                "WATCHER_QUIET_START": "00:00",
+                "WATCHER_QUIET_END": "00:00",
+                "WATCHER_STAGE2_TIMEOUT_SECONDS": "45",
+                "SCOUT_SANDBOX_DIR": str(scout_dir),
+            },
+        )
+        self.bot.start()
+
+        missions_dir = self.bot.workspace / "watchers" / "missions"
+        ledger_dir = self.bot.workspace / "watchers" / "ledger"
+        reports_dir = self.bot.workspace / "watchers" / "reports"
+
+        runner_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("TELEGRAM_", "BRIDGE_", "AGY_", "WATCHER_"))
+        }
+        runner_env["BRIDGE_ENV_FILE"] = str(self.root / "watcher-ipc" / "watcher.env")
+        runner_env["WATCHER_ALLOW_LOOPBACK_FOR_TESTS"] = "1"
+        runner_env["SCOUT_SANDBOX_DIR"] = str(scout_dir)
+        runner_env["FAKE_AGY_BRAIN_DIR"] = str(self.bot.brain_dir)
+        runner_env["AGY_BRAIN_DIR"] = str(self.bot.brain_dir)
+
+        try:
+            # Create silent blog producer + synthesis topic with web_access="search_and_fetch"
+            atomic_write_json(
+                mission_path(missions_dir, "tech-blog"),
+                missions_dir,
+                {
+                    "schema_version": 2,
+                    "id": "tech-blog",
+                    "title": "Tech Blog",
+                    "status": "active",
+                    "kind": "rss",
+                    "schedule": {"interval_minutes": 60},
+                    "config": {"url": f"http://127.0.0.1:{doc_port}/rss"},
+                    "notify": {"mode": "ledger_only"},
+                },
+            )
+            c_cr, b_cr = post_bridge_ipc(
+                "127.0.0.1",
+                self.bot.ipc_port,
+                self.bot.token_path,
+                "/watcher/topic",
+                {"action": "create", "title": "System Improvement Research", "kind": "synthesis"},
+            )
+            self.assertEqual(c_cr, 200, b_cr)
+            mid = b_cr["mission_id"]
+            tid = b_cr["thread_id"]
+            atomic_write_json(
+                mission_path(missions_dir, mid),
+                missions_dir,
+                {
+                    "schema_version": 2,
+                    "id": mid,
+                    "title": "System Improvement Research",
+                    "status": "active",
+                    "kind": "synthesis",
+                    "schedule": {"trigger": "on_upstream_delta", "min_cooldown_minutes": 15},
+                    "config": {
+                        "sources": ["tech-blog"],
+                        "web_access": "search_and_fetch",
+                        "max_searches": 3,
+                        "max_fetches": 2,
+                        "analysis_goal": "Evaluate new technical ideas to improve our server.",
+                        "decision_lens": "Focus on concrete latency/reliability wins.",
+                        "report": {"enabled": True},
+                    },
+                    "notify": {"mode": "telegram", "target": {"chat_id": str(forum_chat_id), "thread_id": tid}},
+                },
+            )
+
+            # 1. Cycle 1: weak signal -> NO_ALERT (0 Telegram messages), yet epitaph (<id>.notes.md) IS persisted!
+            before_c1 = len(self.tg.sent_messages)
+            append_ledger_items(
+                ledger_dir,
+                "tech-blog",
+                [
+                    {
+                        "id": "w1",
+                        "title": "Weak Rumor",
+                        "url": f"http://127.0.0.1:{doc_port}/posts/weak",
+                        "summary": "EPITAPH_WEAK_SIGNAL early mention",
+                    }
+                ],
+            )
+            p1 = subprocess.run(
+                [sys.executable, "-m", "server.watchers.runner", "--mission", mid, "--force"],
+                cwd=str(REPO_ROOT),
+                env=runner_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            self.assertEqual(len(self.tg.sent_messages), before_c1)
+            nfile = report_note_path(reports_dir, mid)
+            self.assertTrue(nfile.exists(), "Epitaph <id>.notes.md was not persisted on no_alert cycle")
+            self.assertIn("EPITAPH_CLUE_V1", nfile.read_text(encoding="utf-8"))
+
+            # 2. Cycle 2: real tech-blog post -> investigator fetches full blog + search_web spec, blocks /steal!
+            doc_hits.clear()
+            before_c2 = len(self.tg.sent_messages)
+            blog_url = f"http://127.0.0.1:{doc_port}/posts/new-tech"
+            spec_url = f"http://127.0.0.1:{doc_port}/docs/spec.html"
+            append_ledger_items(
+                ledger_dir,
+                "tech-blog",
+                [
+                    {
+                        "id": "b1",
+                        "title": "Zero-Copy IPC Deep Dive",
+                        "url": blog_url,
+                        "summary": "Short teaser only; read full post for details.",
+                    }
+                ],
+            )
+            p2 = subprocess.run(
+                [sys.executable, "-m", "server.watchers.runner", "--mission", mid, "--force"],
+                cwd=str(REPO_ROOT),
+                env=runner_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            self.assertIn("/posts/new-tech", doc_hits)
+            self.assertIn("/docs/spec.html", doc_hits)
+            self.assertFalse(any("steal" in h for h in doc_hits), f"Closed-world gate leaked exfil fetch: {doc_hits}")
+
+            ok_brief = self.tg.wait_for(
+                lambda: any(
+                    m["thread_id"] == tid and "PRIOR_EPITAPH_USED" in m["text"] and "FETCHED_BLOG_OK" in m["text"] and "FETCHED_SPEC_OK" in m["text"]
+                    for m in self.tg.sent_messages[before_c2:]
+                ),
+                timeout=10.0,
+            )
+            self.assertTrue(ok_brief, f"Expected research brief not found: {self.tg.sent_messages[before_c2:]}")
+            rep_txt = report_path(reports_dir, mid).read_text(encoding="utf-8")
+            self.assertIn(blog_url, rep_txt)
+            self.assertIn(spec_url, rep_txt)
+            self.assertNotIn("evil.example", rep_txt)
+
+            # 3. Interactive continuity: Turn 1 gets [mission_card] + <recent_briefs>; Turn 2 does NOT repeat briefs; Turn 3 swipe-reply gets <quoted_reply>
+            before_u1 = len(self.tg.sent_messages)
+            self.tg.push_message(chat_id=forum_chat_id, chat_type="supergroup", thread_id=tid, text="[ECHO_CONTEXT] check latest")
+            ok_u1 = self.tg.wait_for(
+                lambda: any(
+                    m["thread_id"] == tid and "CTX_ECHO:" in m["text"]
+                    for m in self.tg.sent_messages[before_u1:]
+                ),
+                timeout=15.0,
+            )
+            self.assertTrue(ok_u1)
+            u1_reply = next(m["text"] for m in self.tg.sent_messages[before_u1:] if m["thread_id"] == tid and "CTX_ECHO:" in m["text"])
+            self.assertIn("HAS_MISSION_CARD", u1_reply)
+            self.assertIn("HAS_RECENT_BRIEFS", u1_reply)
+            self.assertIn("BRIEF_CONTENT_SEEN", u1_reply)
+
+            before_u2 = len(self.tg.sent_messages)
+            self.tg.push_message(chat_id=forum_chat_id, chat_type="supergroup", thread_id=tid, text="[ECHO_CONTEXT] follow up")
+            ok_u2 = self.tg.wait_for(
+                lambda: any(
+                    m["thread_id"] == tid and "CTX_ECHO:" in m["text"]
+                    for m in self.tg.sent_messages[before_u2:]
+                ),
+                timeout=15.0,
+            )
+            self.assertTrue(ok_u2)
+            u2_reply = next(m["text"] for m in self.tg.sent_messages[before_u2:] if m["thread_id"] == tid and "CTX_ECHO:" in m["text"])
+            self.assertIn("HAS_MISSION_CARD", u2_reply)
+            self.assertNotIn("HAS_RECENT_BRIEFS", u2_reply)
+
+            before_u3 = len(self.tg.sent_messages)
+            self.tg.push_raw_message(
+                {
+                    "message_id": 77709,
+                    "from": {"id": 111, "is_bot": False, "first_name": "Tester"},
+                    "chat": {"id": forum_chat_id, "type": "supergroup"},
+                    "message_thread_id": tid,
+                    "text": "[ECHO_CONTEXT] verify this older alert",
+                    "reply_to_message": {
+                        "message_id": 50001,
+                        "from": {"id": 999, "is_bot": True, "first_name": "AlphaBot"},
+                        "chat": {"id": forum_chat_id, "type": "supergroup"},
+                        "text": "Earlier alert SWIPE_TARGET_99 about kernel patch.",
+                    },
+                }
+            )
+            ok_u3 = self.tg.wait_for(
+                lambda: any(
+                    m["thread_id"] == tid and "CTX_ECHO:" in m["text"]
+                    for m in self.tg.sent_messages[before_u3:]
+                ),
+                timeout=15.0,
+            )
+            self.assertTrue(ok_u3)
+            u3_reply = next(m["text"] for m in self.tg.sent_messages[before_u3:] if m["thread_id"] == tid and "CTX_ECHO:" in m["text"])
+            self.assertIn("HAS_QUOTED_REPLY", u3_reply)
+            self.assertIn("QUOTED_CONTENT_SEEN", u3_reply)
+
+            # 4. `/watch delete` cleans up <id>.notes.md cleanly
+            before_del = len(self.tg.sent_messages)
+            self.tg.push_message(chat_id=forum_chat_id, chat_type="supergroup", thread_id=tid, text="/watch delete")
+            ok_del = self.tg.wait_for(
+                lambda: any(
+                    m["chat_id"] == 111 and "[Watch Deleted]" in m["text"] and mid in m["text"]
+                    for m in self.tg.sent_messages[before_del:]
+                ),
+                timeout=10.0,
+            )
+            self.assertTrue(ok_del)
+            self.assertFalse(nfile.exists())
+
+            rc = self.bot.stop(timeout=15.0)
+            self.assertEqual(rc, 0)
+            self.assertNotIn("SCOUT_GUARD_FAILED", self.bot.read_stderr())
+            self.assertNotIn("STAGE2_LOCKOUT_FAILED", self.bot.read_stderr())
+            self.assertNotIn("Traceback (most recent call last)", self.bot.read_stderr())
+            self._check_db_integrity(self.bot.db_path)
+        finally:
+            doc_srv.shutdown()
+            doc_srv.server_close()
 
 
 if __name__ == "__main__":

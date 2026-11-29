@@ -373,6 +373,7 @@ class BridgeStore:
         content_preview: str = "",
         attachments: list[dict] | None = None,
     ) -> None:
+        preview_cap = 2000 if origin in ("watcher_brief", "watcher_synthesis") else 500
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO message_log "
@@ -384,8 +385,58 @@ class BridgeStore:
                     origin,
                     external_message_id,
                     agy_step_index,
-                    content_preview[:500],
+                    content_preview[:preview_cap],
                     json.dumps(attachments or []),
                     time.time(),
                 ),
             )
+
+    def get_recent_watcher_briefs_since_last_inbound(
+        self,
+        binding_id: int,
+        *,
+        max_briefs: int = 5,
+        max_total_chars: int = 4000,
+    ) -> list[dict[str, Any]]:
+        """Return delivered watcher/synthesis briefs posted after the last user inbound turn.
+
+        Ordered chronologically (oldest -> newest), bounded by `max_briefs` and `max_total_chars`.
+        """
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(id) AS last_in_id FROM message_log "
+                "WHERE binding_id = ? AND direction = 'in'",
+                (binding_id,),
+            ).fetchone()
+            last_in_id = int(row["last_in_id"]) if (row and row["last_in_id"] is not None) else 0
+            rows = self._conn.execute(
+                "SELECT id, origin, content_preview, created_at FROM message_log "
+                "WHERE binding_id = ? AND direction = 'out' "
+                "AND origin IN ('watcher_brief', 'watcher_synthesis') "
+                "AND id > ? "
+                "ORDER BY id DESC LIMIT ?",
+                (binding_id, last_in_id, max(1, int(max_briefs))),
+            ).fetchall()
+
+        selected: list[dict[str, Any]] = []
+        total = 0
+        for r in rows:
+            txt = str(r["content_preview"] or "").strip()
+            if not txt:
+                continue
+            remaining = max_total_chars - total
+            if remaining <= 0:
+                break
+            if len(txt) > remaining:
+                txt = txt[: max(0, remaining - 3)] + "..."
+            selected.append(
+                {
+                    "id": int(r["id"]),
+                    "origin": str(r["origin"]),
+                    "text": txt,
+                    "created_at": float(r["created_at"]),
+                }
+            )
+            total += len(txt)
+        selected.reverse()
+        return selected
