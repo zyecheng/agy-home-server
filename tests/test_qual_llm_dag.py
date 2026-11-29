@@ -124,9 +124,12 @@ class Tier3LLMQualificationTest(unittest.TestCase):
         for skill_name in ("plan-research-dag", "manage-missions"):
             s_dir = ws_agents / "skills" / skill_name
             s_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(
-                REPO_ROOT / "alpha-workspace" / ".agents" / "skills" / skill_name / "SKILL.md",
-                s_dir / "SKILL.md",
+            skill_text = (
+                REPO_ROOT / "alpha-workspace" / ".agents" / "skills" / skill_name / "SKILL.md"
+            ).read_text(encoding="utf-8")
+            (s_dir / "SKILL.md").write_text(
+                skill_text.replace("/home/agy/agy-server", str(REPO_ROOT)),
+                encoding="utf-8",
             )
         hooks_text = (REPO_ROOT / "alpha-workspace" / ".agents" / "hooks.json").read_text(encoding="utf-8")
         (ws_agents / "hooks.json").write_text(

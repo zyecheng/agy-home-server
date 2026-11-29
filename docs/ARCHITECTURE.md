@@ -277,7 +277,7 @@ All tests run completely isolated from the live daemon (ephemeral IPC port, temp
 | `server/watchers/__main__.py` | Watcher CLI (`probe`, `validate-graph`, `dry-run`, `topic plan-create|bind|plan-close|create|archive|reopen|delete`) |
 | `server/alpha_ssh.py` | Read-only SSH helper CLI (`alpha-ssh`) |
 | `server/set_env.py` | Exclusive `0600` atomic `.env` updater |
-| `scripts/deploy.ps1` | Binary-safe Windows → Linux deployment script with `/health` & unit verification |
+| `scripts/deploy.ps1` & `deploy-local.sh` | Windows → Linux SSH deploy & on-box dev-to-prod deploy (runs offline Tier 1 gate, supports `--service-user`, verifies `/health`) |
 | `scripts/setup-vm.ps1` & `build-cidata-iso.ps1` | Reproducible VirtualBox + `cloud-init` provisioning (WHPX 1-vCPU safe) |
 | `scripts/set-bot-token.ps1` | Masked Windows GUI secret injector |
 | `systemd/agy-*.{service,timer,path}` | Hardened systemd units (`agy-telegram`, `agy-watcher`, `agy-health`) |

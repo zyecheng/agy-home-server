@@ -24,8 +24,11 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full system architecture, t
 # SSH into staging VM (configured in ~/.ssh/config)
 ssh agy-staging
 
-# Deploy latest repo to staging VM (or swap to target host)
+# Deploy latest repo from Windows to staging VM (or swap to target host)
 powershell -ExecutionPolicy Bypass -File .\scripts\deploy.ps1 -TargetHost agy-staging
+
+# Or deploy directly on the Linux home server from a separate dev checkout (runs Tier 1 tests first)
+# ./scripts/deploy-local.sh --service-user agy-prod
 
 # Check service status & logs
 ssh agy-staging "systemctl status agy-telegram.service --no-pager && journalctl -u agy-telegram.service -n 30 --no-pager"
