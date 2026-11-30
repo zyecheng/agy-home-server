@@ -23,7 +23,7 @@ from .schema import (
 
 MAX_DAG_DEPTH = 3
 MAX_GRAPH_NODES = 40
-MAX_PNG_BYTES = 2 * 1024 * 1024  # 2 MiB
+MAX_PNG_BYTES = 4 * 1024 * 1024  # 4 MiB
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _SAFE_DOT_ID_RE = re.compile(r"[^A-Za-z0-9_]+")
 
@@ -277,16 +277,103 @@ def _html_esc(text: str, max_len: int = 64) -> str:
     return html.escape(clean, quote=True)
 
 
-def _dot_header(title: str) -> list[str]:
+_FONT_FAMILY = "WenQuanYi Zen Hei,DejaVu Sans"
+
+
+def _dot_header(title: str, subtitle: str = "") -> list[str]:
     safe_title = _html_esc(title, 80)
+    sub_html = (
+        f'  <font point-size="9.5" color="#64748b">{_html_esc(subtitle, 48)}</font>'
+        if subtitle
+        else ""
+    )
     return [
         "digraph research_dag {",
-        '  graph [rankdir=LR, dpi=180, bgcolor="#ffffff", pad="0.28", nodesep="0.38", ranksep="0.72", fontname="WenQuanYi Zen Hei,DejaVu Sans", labelloc="t", fontsize=13, fontcolor="#0f172a", label=<<b>'
-        + safe_title
-        + "</b>>];",
-        '  node [shape=box, style="rounded,filled", fontname="WenQuanYi Zen Hei,DejaVu Sans", fontsize=10, margin="0.14,0.10", penwidth=1.5];',
-        '  edge [fontname="WenQuanYi Zen Hei,DejaVu Sans", fontsize=9, arrowsize=0.75, penwidth=1.4];',
+        (
+            '  graph [rankdir=LR, dpi=220, bgcolor="#ffffff", pad="0.35", '
+            'nodesep="0.24", ranksep="0.95", splines=true, '
+            f'fontname="{_FONT_FAMILY}", labelloc="t", labeljust="l", '
+            'label=<<table border="0" cellborder="0" cellspacing="0" cellpadding="2">'
+            f'<tr><td align="left"><font point-size="14" color="#0f172a"><b>{safe_title}</b></font>{sub_html}</td></tr>'
+            "</table>>];"
+        ),
+        f'  node [shape=plain, fontname="{_FONT_FAMILY}"];',
+        f'  edge [fontname="{_FONT_FAMILY}", fontsize=8.5, arrowsize=0.65, penwidth=1.25];',
     ]
+
+
+def _pill_badge(text: str, bg: str) -> str:
+    return (
+        f'<table border="0" cellborder="0" cellspacing="0" cellpadding="2" bgcolor="{bg}" style="rounded">'
+        f'<tr><td><font point-size="7.5" color="#ffffff"><b> {_html_esc(text, 24)} </b></font></td></tr>'
+        "</table>"
+    )
+
+
+def _producer_card_html(
+    *,
+    mid: str,
+    badge_text: str,
+    badge_bg: str,
+    border: str,
+    bg: str,
+    meta_line: str,
+    meta_color: str = "#64748b",
+) -> str:
+    return (
+        f'<<table border="1" cellborder="0" cellspacing="0" cellpadding="6" style="rounded" '
+        f'color="{border}" bgcolor="{bg}" width="255">'
+        "<tr>"
+        f'<td align="left" width="175"><font point-size="10" color="#0f172a"><b>{_html_esc(mid, 32)}</b></font></td>'
+        f'<td align="right">{_pill_badge(badge_text, badge_bg)}</td>'
+        "</tr>"
+        f'<tr><td colspan="2" align="left"><font point-size="8.5" color="{meta_color}">{_html_esc(meta_line, 48)}</font></td></tr>'
+        "</table>>"
+    )
+
+
+def _synthesis_card_html(
+    *,
+    sid: str,
+    badge_text: str,
+    badge_bg: str,
+    border: str,
+    bg: str,
+    sched_line: str,
+    web_line: str,
+    report_lines: list[tuple[str, str]],
+) -> str:
+    rows = [
+        "<tr>"
+        f'<td align="left" width="185"><font point-size="10.5" color="#0f172a"><b>{_html_esc(sid, 32)}</b></font></td>'
+        f'<td align="right">{_pill_badge(badge_text, badge_bg)}</td>'
+        "</tr>",
+        f'<tr><td colspan="2" align="left"><font point-size="8.5" color="#334155">{_html_esc(sched_line, 48)}</font></td></tr>',
+        f'<tr><td colspan="2" align="left"><font point-size="8.5" color="#334155">{_html_esc(web_line, 48)}</font></td></tr>',
+    ]
+    if report_lines:
+        rows.append("<hr/>")
+        for r_txt, r_col in report_lines:
+            rows.append(
+                f'<tr><td colspan="2" align="left"><font point-size="8" color="{r_col}">{_html_esc(r_txt, 52)}</font></td></tr>'
+            )
+    return (
+        f'<<table border="1.5" cellborder="0" cellspacing="0" cellpadding="7" style="rounded" '
+        f'color="{border}" bgcolor="{bg}" width="275">'
+        + "".join(rows)
+        + "</table>>"
+    )
+
+
+def _output_topic_card_html(topic_title: str, subtitle: str) -> str:
+    return (
+        '<<table border="1" cellborder="0" cellspacing="0" cellpadding="7" style="rounded" '
+        'color="#0ea5e9" bgcolor="#f0f9ff" width="175">'
+        '<tr><td align="center"><font point-size="9.5" color="#0369a1"><b>Telegram Topic</b></font></td></tr>'
+        f'<tr><td align="center"><font point-size="8.5" color="#334155">{_html_esc(topic_title, 28)}</font></td></tr>'
+        f'<tr><td align="center"><font point-size="8" color="#0284c7">{_html_esc(subtitle, 32)}</font></td></tr>'
+        "</table>>"
+    )
 
 
 def render_live_dag_dot(
@@ -296,12 +383,13 @@ def render_live_dag_dot(
     ledger_dir: Path,
     title: str = "Research & Synthesis DAG",
 ) -> str:
-    """Render live missions from disk into a clean left-to-right Graphviz DOT graph."""
+    """Render live missions from disk into a crisp card-based left-to-right Graphviz DOT graph."""
     capped = list(missions)[:MAX_GRAPH_NODES]
     if not capped:
-        lines = _dot_header(title)
+        lines = _dot_header(title, "0 NODES")
         lines.append(
-            '  empty [label=<<i>No watch missions yet. Use /newwatch to start one.</i>>, fillcolor="#f8fafc", color="#94a3b8", fontcolor="#475569"];'
+            '  empty [label=<<table border="1" cellborder="0" cellspacing="0" cellpadding="10" style="rounded" color="#cbd5e1" bgcolor="#f8fafc">'
+            '<tr><td><font point-size="9.5" color="#475569"><i>No watch missions yet. Use /newwatch to start one.</i></font></td></tr></table>>];'
         )
         lines.append("}")
         return "\n".join(lines)
@@ -310,14 +398,19 @@ def render_live_dag_dot(
     states = {mid: load_safe_state(state_dir, m) for mid, m in by_id.items()}
     latest_seqs = {mid: get_latest_ledger_seq(ledger_dir, mid) for mid in by_id}
 
-    lines = _dot_header(f"{title} ({len(capped)} nodes)")
+    has_scoping = any(str(m.get("status") or "") == "scoping" for m in capped)
+    mode_tag = "PROPOSED DAG" if has_scoping else "LIVE DAG"
+    lines = _dot_header(title, f"{mode_tag} · {len(capped)} NODE{'S' if len(capped) != 1 else ''}")
 
     producers = sorted(mid for mid, m in by_id.items() if m.get("kind") != "synthesis")
     synths = sorted(mid for mid, m in by_id.items() if m.get("kind") == "synthesis")
 
     if producers:
         lines.append("  subgraph cluster_producers {")
-        lines.append('    label=<<b>PRODUCERS (Wave 0)</b>>; fontsize=9; fontcolor="#475569"; style="rounded,dashed"; color="#cbd5e1"; bgcolor="#f8fafc";')
+        lines.append(
+            '    label=<<font point-size="8.5" color="#64748b"><b>WAVE 0 · PRODUCERS (0 LLM)</b></font>>;'
+            ' labeljust="l"; style="rounded,dashed"; color="#cbd5e1"; penwidth=1.0; bgcolor="#f8fafc"; margin="14";'
+        )
         for mid in producers:
             m = by_id[mid]
             st = states[mid]
@@ -325,81 +418,86 @@ def render_live_dag_dot(
             kind = str(m.get("kind") or "rss")
             mode = str((m.get("notify") or {}).get("mode") or "telegram")
             fails = int(st.get("consecutive_failures") or 0)
-            degraded = (status != "active") or (fails >= 2)
+            degraded = (status not in ("active", "scoping")) or (fails >= 2)
             seq = latest_seqs[mid]
             sched = _format_schedule_short(m)
+            meta_color = "#64748b"
 
             if status == "scoping":
-                fill, border, style = "#fffbeb", "#d97706", "rounded,filled,dashed"
-                badge = f"DRAFT · {mode}"
-                badge_color = "#b45309"
+                bg, border, badge_text, badge_bg = "#fffdf5", "#d97706", "DRAFT", "#d97706"
+                meta_line = f"{kind} · {sched} · {mode}"
             elif degraded:
-                fill, border, style = "#fef2f2", "#dc2626", "rounded,filled"
-                badge = f"DEGRADED ({fails} fails)" if fails >= 2 else status.upper()
-                badge_color = "#dc2626"
+                bg, border, badge_bg = "#fef2f2", "#dc2626", "#dc2626"
+                badge_text = f"DEGRADED ({fails} fails)" if fails >= 2 else status.upper()
+                last_err = str(st.get("last_error") or "").strip()[:24]
+                meta_line = f"{kind} · {last_err or sched} · seq={seq}"
+                meta_color = "#b91c1c"
             elif mode == "ledger_only":
-                fill, border, style = "#f1f5f9", "#64748b", "rounded,filled,dashed"
-                badge = "SILENT · ledger_only"
-                badge_color = "#475569"
+                bg, border, badge_text, badge_bg = "#ffffff", "#94a3b8", "SILENT", "#475569"
+                meta_line = f"{kind} · {sched} · ledger_only · seq={seq}"
             else:
-                fill, border, style = "#ecfdf5", "#16a34a", "rounded,filled"
-                badge = "ACTIVE · telegram"
-                badge_color = "#15803d"
+                bg, border, badge_text, badge_bg = "#f0fdf4", "#16a34a", "ACTIVE", "#16a34a"
+                meta_line = f"{kind} · {sched} · telegram · seq={seq}"
+                meta_color = "#475569"
 
             nid = _dot_node_id("p", mid)
-            label = (
-                f"<<b>{_html_esc(mid, 40)}</b>"
-                f'<br/><font point-size="8.5" color="{badge_color}">{_html_esc(badge, 32)}</font>'
-                f'<br/><font point-size="8.5" color="#475569">{_html_esc(kind, 20)} · {_html_esc(sched, 24)} · seq={seq}</font>>'
+            card = _producer_card_html(
+                mid=mid,
+                badge_text=badge_text,
+                badge_bg=badge_bg,
+                border=border,
+                bg=bg,
+                meta_line=meta_line,
+                meta_color=meta_color,
             )
-            lines.append(
-                f'    {nid} [label={label}, fillcolor="{fill}", color="{border}", style="{style}"];'
-            )
+            lines.append(f"    {nid} [label={card}];")
         lines.append("  }")
 
-    if synths:
-        lines.append("  subgraph cluster_synthesis {")
-        lines.append('    label=<<b>SYNTHESIS &amp; REPORTS</b>>; fontsize=9; fontcolor="#1d4ed8"; style="rounded,dashed"; color="#bfdbfe"; bgcolor="#f8fafc";')
-        for sid in synths:
-            sm = by_id[sid]
-            cfg = sm.get("config") or {}
-            status = str(sm.get("status") or "active")
-            sched = _format_schedule_short(sm)
-            rep_on = bool((cfg.get("report") or {}).get("enabled"))
-            web_acc = str(cfg.get("web_access") or "none")
-            extras = []
-            if rep_on:
-                extras.append("living report")
-            if web_acc != "none":
-                extras.append(web_acc)
-            extra_line = " · ".join(extras) if extras else "brief only"
+    for sid in synths:
+        sm = by_id[sid]
+        cfg = sm.get("config") or {}
+        status = str(sm.get("status") or "active")
+        sched = _format_schedule_short(sm)
+        rep_on = bool((cfg.get("report") or {}).get("enabled"))
+        web_acc = str(cfg.get("web_access") or "none")
+        notify_mode = str((sm.get("notify") or {}).get("mode") or "telegram")
 
-            if status == "scoping":
-                fill, border, s_style = "#fffbeb", "#d97706", "rounded,filled,dashed"
-                s_badge = "SYNTHESIS · DRAFT (SCOPING)"
-                s_bcol = "#b45309"
-            elif status != "active":
-                fill, border, s_style = "#f8fafc", "#94a3b8", "rounded,filled"
-                s_badge = f"SYNTHESIS · {status.upper()}"
-                s_bcol = "#475569"
-            else:
-                fill, border, s_style = "#eff6ff", "#2563eb", "rounded,filled"
-                s_badge = f"SYNTHESIS · {status.upper()}"
-                s_bcol = "#1d4ed8"
+        if status == "scoping":
+            bg, border, badge_text, badge_bg = "#eff6ff", "#2563eb", "DRAFT", "#d97706"
+        elif status != "active":
+            bg, border, badge_text, badge_bg = "#f8fafc", "#94a3b8", status.upper(), "#64748b"
+        else:
+            bg, border, badge_text, badge_bg = "#eff6ff", "#2563eb", "SYNTHESIS", "#2563eb"
 
-            nid = _dot_node_id("s", sid)
-            label = (
-                f"<<b>{_html_esc(sid, 40)}</b>"
-                f'<br/><font point-size="8.5" color="{s_bcol}">{_html_esc(s_badge, 32)}</font>'
-                f'<br/><font point-size="8.5" color="#334155">{_html_esc(sched, 28)}</font>'
-                f'<br/><font point-size="8" color="#475569">{_html_esc(extra_line, 44)}</font>>'
-            )
-            lines.append(
-                f'    {nid} [label={label}, fillcolor="{fill}", color="{border}", style="{s_style}", penwidth=2.0];'
-            )
-        lines.append("  }")
+        web_line = f"Web: {web_acc}" if web_acc != "none" else "Web: none (strict 0-tool)"
+        report_lines: list[tuple[str, str]] = []
+        if rep_on:
+            report_lines.append((f"reports/{sid}.md", "#1e40af"))
+            report_lines.append((f"reports/{sid}.notes.md", "#475569"))
+        else:
+            report_lines.append((f"notes: reports/{sid}.notes.md", "#475569"))
 
-    # Edges with live unread / stale badges
+        nid = _dot_node_id("s", sid)
+        card = _synthesis_card_html(
+            sid=sid,
+            badge_text=badge_text,
+            badge_bg=badge_bg,
+            border=border,
+            bg=bg,
+            sched_line=f"Schedule: {sched}",
+            web_line=web_line,
+            report_lines=report_lines,
+        )
+        lines.append(f"  {nid} [label={card}];")
+
+        if notify_mode != "ledger_only":
+            out_nid = _dot_node_id("out", sid)
+            topic_title = str(sm.get("title") or sid)
+            sub_txt = "brief + /watch report" if rep_on else "brief + topic chat"
+            lines.append(f"  {out_nid} [label={_output_topic_card_html(topic_title, sub_txt)}];")
+            lines.append(f'  {nid}:e -> {out_nid}:w [color="#2563eb", penwidth=1.5];')
+
+    # Edges with smooth :e -> :w ports and high-signal live unread/stale labels only
     for sid in synths:
         sm = by_id[sid]
         s_st = states[sid]
@@ -411,16 +509,26 @@ def render_live_dag_dot(
                 continue
             if src not in by_id:
                 miss_nid = _dot_node_id("m", src)
-                lines.append(
-                    f'  {miss_nid} [label=<<b>{_html_esc(src, 36)}</b><br/><font point-size="8" color="#dc2626">MISSING</font>>, fillcolor="#fef2f2", color="#dc2626", style="rounded,filled,dashed"];'
+                miss_card = _producer_card_html(
+                    mid=src,
+                    badge_text="MISSING",
+                    badge_bg="#dc2626",
+                    border="#dc2626",
+                    bg="#fef2f2",
+                    meta_line="source mission not found",
+                    meta_color="#b91c1c",
                 )
-                lines.append(f'  {miss_nid} -> {s_nid} [label=" missing", color="#dc2626", fontcolor="#dc2626", style="dashed"];')
+                lines.append(f"  {miss_nid} [label={miss_card}];")
+                lines.append(
+                    f'  {miss_nid}:e -> {s_nid}:w [label=" missing", color="#dc2626", fontcolor="#dc2626", style="dashed"];'
+                )
                 continue
             pm = by_id[src]
             p_st = states[src]
             p_nid = _dot_node_id("s" if pm.get("kind") == "synthesis" else "p", src)
             fails = int(p_st.get("consecutive_failures") or 0)
             p_status = str(pm.get("status") or "")
+            p_mode = str((pm.get("notify") or {}).get("mode") or "telegram")
             p_degraded = (p_status not in ("active", "scoping")) or (fails >= 2)
             cur_seq = int(cursors.get(src, 0))
             unread = (
@@ -428,30 +536,28 @@ def render_live_dag_dot(
                 if src in cursors
                 else latest_seqs[src]
             )
-            if p_status == "scoping" or str(sm.get("status") or "") == "scoping":
-                lines.append(
-                    f'  {p_nid} -> {s_nid} [label=" draft", color="#d97706", fontcolor="#b45309", style="dashed"];'
-                )
+            if p_status == "scoping":
+                lines.append(f'  {p_nid}:e -> {s_nid}:w [color="#d97706", style="dashed"];')
             elif p_degraded:
                 elabel = f" stale (+{unread})" if unread > 0 else " stale!"
                 lines.append(
-                    f'  {p_nid} -> {s_nid} [label="{_html_esc(elabel, 24)}", color="#dc2626", fontcolor="#dc2626", style="dashed"];'
+                    f'  {p_nid}:e -> {s_nid}:w [label="{_html_esc(elabel, 24)}", color="#dc2626", fontcolor="#dc2626", style="dashed"];'
                 )
             elif unread > 0:
                 lines.append(
-                    f'  {p_nid} -> {s_nid} [label=" +{unread} new", color="#16a34a", fontcolor="#15803d"];'
+                    f'  {p_nid}:e -> {s_nid}:w [label=" +{unread} new", color="#16a34a", fontcolor="#15803d"];'
                 )
+            elif p_mode != "ledger_only":
+                lines.append(f'  {p_nid}:e -> {s_nid}:w [color="#16a34a"];')
             else:
-                lines.append(
-                    f'  {p_nid} -> {s_nid} [label=" synced", color="#64748b", fontcolor="#64748b"];'
-                )
+                lines.append(f'  {p_nid}:e -> {s_nid}:w [color="#64748b"];')
 
     lines.append("}")
     return "\n".join(lines)
 
 
 def render_blueprint_dot(spec: dict[str, Any]) -> str:
-    """Render a proposed Planning Topic DAG blueprint into a Graphviz DOT graph.
+    """Render a proposed Planning Topic DAG blueprint into a crisp card-based Graphviz DOT graph.
 
     Expected spec shape:
       {
@@ -476,63 +582,72 @@ def render_blueprint_dot(spec: dict[str, Any]) -> str:
     producers = [n for n in nodes if str(n.get("kind") or "").lower() != "synthesis"]
     synths = [n for n in nodes if str(n.get("kind") or "").lower() == "synthesis"]
 
-    lines = _dot_header(title)
+    lines = _dot_header(title, f"BLUEPRINT · {len(nodes)} NODE{'S' if len(nodes) != 1 else ''}")
 
     if producers:
         lines.append("  subgraph cluster_producers {")
-        lines.append('    label=<<b>PRODUCERS (Wave 0)</b>>; fontsize=9; fontcolor="#475569"; style="rounded,dashed"; color="#cbd5e1"; bgcolor="#f8fafc";')
+        lines.append(
+            '    label=<<font point-size="8.5" color="#64748b"><b>WAVE 0 · PRODUCERS (0 LLM)</b></font>>;'
+            ' labeljust="l"; style="rounded,dashed"; color="#cbd5e1"; penwidth=1.0; bgcolor="#f8fafc"; margin="14";'
+        )
         for n in producers:
             nid_raw = str(n["id"]).strip()
             kind = str(n.get("kind") or "rss").strip()
             sched = str(n.get("schedule") or "1h").strip()
             role = str(n.get("role") or "new_silent").strip().lower()
             if role == "reuse":
-                fill, border, style = "#ecfdf5", "#16a34a", "rounded,filled"
-                badge, bcol = "REUSE EXISTING", "#15803d"
+                bg, border, badge_text, badge_bg = "#f0fdf4", "#16a34a", "REUSE", "#16a34a"
+                meta_line = f"{kind} · {sched} · existing"
             elif role == "new_telegram":
-                fill, border, style = "#f0f9ff", "#0284c7", "rounded,filled"
-                badge, bcol = "NEW · telegram topic", "#0369a1"
+                bg, border, badge_text, badge_bg = "#f0f9ff", "#0284c7", "NEW TOPIC", "#0284c7"
+                meta_line = f"{kind} · {sched} · telegram"
             else:
-                fill, border, style = "#f1f5f9", "#64748b", "rounded,filled,dashed"
-                badge, bcol = "NEW SILENT · ledger_only", "#475569"
+                bg, border, badge_text, badge_bg = "#ffffff", "#94a3b8", "NEW SILENT", "#475569"
+                meta_line = f"{kind} · {sched} · ledger_only"
 
             nid = _dot_node_id("p", nid_raw)
-            label = (
-                f"<<b>{_html_esc(nid_raw, 40)}</b>"
-                f'<br/><font point-size="8.5" color="{bcol}">{_html_esc(badge, 32)}</font>'
-                f'<br/><font point-size="8.5" color="#475569">{_html_esc(kind, 20)} · {_html_esc(sched, 24)}</font>>'
+            card = _producer_card_html(
+                mid=nid_raw,
+                badge_text=badge_text,
+                badge_bg=badge_bg,
+                border=border,
+                bg=bg,
+                meta_line=meta_line,
             )
-            lines.append(
-                f'    {nid} [label={label}, fillcolor="{fill}", color="{border}", style="{style}"];'
-            )
+            lines.append(f"    {nid} [label={card}];")
         lines.append("  }")
 
-    if synths:
-        lines.append("  subgraph cluster_synthesis {")
-        lines.append('    label=<<b>SYNTHESIS &amp; LIVING REPORTS</b>>; fontsize=9; fontcolor="#1d4ed8"; style="rounded,dashed"; color="#bfdbfe"; bgcolor="#f8fafc";')
-        for n in synths:
-            nid_raw = str(n["id"]).strip()
-            sched = str(n.get("schedule") or "on_delta").strip()
-            web_acc = str(n.get("web_access") or "none").strip()
-            rep = bool(n.get("report", False))
-            bits = []
-            if rep:
-                bits.append("living report + epitaph")
-            if web_acc and web_acc != "none":
-                bits.append(web_acc)
-            sub = " · ".join(bits) if bits else "telegram brief"
+    for n in synths:
+        nid_raw = str(n["id"]).strip()
+        sched = str(n.get("schedule") or "on_delta").strip()
+        web_acc = str(n.get("web_access") or "none").strip()
+        rep = bool(n.get("report", False))
+        web_line = f"Web: {web_acc}" if web_acc and web_acc != "none" else "Web: none (strict 0-tool)"
+        report_lines: list[tuple[str, str]] = []
+        if rep:
+            report_lines.append((f"reports/{nid_raw}.md", "#1e40af"))
+            report_lines.append((f"reports/{nid_raw}.notes.md", "#475569"))
+        else:
+            report_lines.append((f"notes: reports/{nid_raw}.notes.md", "#475569"))
 
-            nid = _dot_node_id("s", nid_raw)
-            label = (
-                f"<<b>{_html_esc(nid_raw, 40)}</b>"
-                f'<br/><font point-size="8.5" color="#1d4ed8">NEW SYNTHESIS</font>'
-                f'<br/><font point-size="8.5" color="#334155">{_html_esc(sched, 28)}</font>'
-                f'<br/><font point-size="8" color="#475569">{_html_esc(sub, 44)}</font>>'
-            )
-            lines.append(
-                f'    {nid} [label={label}, fillcolor="#eff6ff", color="#2563eb", penwidth=2.0];'
-            )
-        lines.append("  }")
+        nid = _dot_node_id("s", nid_raw)
+        card = _synthesis_card_html(
+            sid=nid_raw,
+            badge_text="SYNTHESIS",
+            badge_bg="#2563eb",
+            border="#2563eb",
+            bg="#eff6ff",
+            sched_line=f"Schedule: {sched}",
+            web_line=web_line,
+            report_lines=report_lines,
+        )
+        lines.append(f"  {nid} [label={card}];")
+
+        out_nid = _dot_node_id("out", nid_raw)
+        lines.append(
+            f"  {out_nid} [label={_output_topic_card_html(title, 'brief + /watch report' if rep else 'brief + topic chat')}];"
+        )
+        lines.append(f'  {nid}:e -> {out_nid}:w [color="#2563eb", penwidth=1.5];')
 
     for n in synths:
         s_nid = _dot_node_id("s", str(n["id"]).strip())
@@ -540,9 +655,14 @@ def render_blueprint_dot(spec: dict[str, Any]) -> str:
             src = str(raw_src).strip()
             if not src or src not in by_id:
                 continue
-            src_kind = str(by_id[src].get("kind") or "").lower()
+            src_node = by_id[src]
+            src_kind = str(src_node.get("kind") or "").lower()
+            src_role = str(src_node.get("role") or "new_silent").lower()
             p_nid = _dot_node_id("s" if src_kind == "synthesis" else "p", src)
-            lines.append(f'  {p_nid} -> {s_nid} [color="#475569"];')
+            if src_role == "reuse":
+                lines.append(f'  {p_nid}:e -> {s_nid}:w [color="#16a34a"];')
+            else:
+                lines.append(f'  {p_nid}:e -> {s_nid}:w [color="#64748b", style="dashed"];')
 
     lines.append("}")
     return "\n".join(lines)

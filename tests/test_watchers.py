@@ -3046,10 +3046,10 @@ class HealthAndRunnerLifecycleTests(unittest.TestCase):
             }
         )
         self.assertIn("digraph research_dag", dot_bp)
-        self.assertIn("REUSE EXISTING", dot_bp)
+        self.assertIn("REUSE", dot_bp)
         self.assertIn("NEW SILENT", dot_bp)
         self.assertIn("search_and_fetch", dot_bp)
-        self.assertIn("p_simon_willison -> s_home_radar", dot_bp)
+        self.assertIn("p_simon_willison:e -> s_home_radar:w", dot_bp)
         self.assertIn("&lt;Radar&gt;", dot_bp)
 
         # 2. Missing dot binary returns None gracefully (ASCII fallback path)
@@ -3348,9 +3348,10 @@ class HealthAndRunnerLifecycleTests(unittest.TestCase):
                 {"id": "s-draft", "title": "Draft Synth", "status": "scoping", "kind": "synthesis", "config": {"sources": ["p-draft"]}}
             )
             dot_draft = render_live_dag_dot([m_draft_p, m_draft_s], state_dir=s_dir, ledger_dir=l_dir, title="Proposed DAG: Draft")
-            self.assertIn("DRAFT · ledger_only", dot_draft)
-            self.assertIn("SYNTHESIS · DRAFT (SCOPING)", dot_draft)
-            self.assertIn('label=" draft"', dot_draft)
+            self.assertIn("DRAFT", dot_draft)
+            self.assertIn("PROPOSED DAG", dot_draft)
+            self.assertIn("ledger_only", dot_draft)
+            self.assertIn('p_p_draft:e -> s_s_draft:w [color="#d97706", style="dashed"]', dot_draft)
             self.assertNotIn("stale!", dot_draft)
 
         # 3. End-to-end router IPC for plan_delete (unbound & already-closed), bind auto-graph (+ no_graph), and /watch graph
