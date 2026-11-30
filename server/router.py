@@ -13,10 +13,12 @@ import platform
 import re
 import secrets
 import signal
+import stat
 import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -794,6 +796,15 @@ class BridgeRouter:
                                 parts.append(f"[initial_request: {req}]")
                             if qs:
                                 parts.append(f"[opening_questions:\n{qs}\n]")
+                    existing = list_missions(self.config.watcher_missions_dir)
+                    if existing:
+                        summaries = [
+                            f"{m.get('id')}({m.get('kind')},{m.get('status')},{(m.get('notify') or {}).get('mode') or 'telegram'})"
+                            for m in existing[:30]
+                        ]
+                        parts.append("[existing_missions: " + ", ".join(summaries) + "]")
+                    else:
+                        parts.append("[existing_missions: none]")
             _append_reply_block(parts)
             return "", "\n".join(parts)
 
@@ -1038,11 +1049,18 @@ class BridgeRouter:
                     target_chat_id = ""
 
             if target_chat_id:
-                self.telegram.send_text_or_markdown_file(
+                cleaned_reply = self._extract_and_send_local_markdown_images(
                     target_chat_id,
+                    target_thread_id,
                     reply_text,
-                    thread_id=target_thread_id,
+                    conv_id=final_conv_id,
                 )
+                if cleaned_reply.strip():
+                    self.telegram.send_text_or_markdown_file(
+                        target_chat_id,
+                        cleaned_reply,
+                        thread_id=target_thread_id,
+                    )
             self._advance_watermark(binding.id, final_conv_id)
             self.store.log_message(
                 binding.id,
@@ -1052,6 +1070,172 @@ class BridgeRouter:
             )
         finally:
             stop_typing.set()
+
+    def _extract_and_send_local_markdown_images(
+        self,
+        chat_id: str,
+        thread_id: int,
+        text: str,
+        *,
+        conv_id: str | None = None,
+        disable_notification: bool = False,
+    ) -> str:
+        """Detect local Markdown images (`![caption](/path.png)`) inside Alpha's workspace or
+        active conversation brain dir, upload them via Telegram `sendPhoto`, and strip the
+        broken local Markdown image / companion `file://` syntax from the text reply.
+        """
+        if not text or "![" not in text:
+            return text
+
+        img_re = re.compile(r"!\[([^\]]{0,200})\]\(([^)\s]+)\)")
+        allowed_exts = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+        max_bytes = 10 * 1024 * 1024
+        max_images = 4
+
+        try:
+            ws_root = self.config.alpha_workspace.resolve()
+        except OSError:
+            ws_root = None
+        conv_brain_root: Path | None = None
+        if conv_id and is_safe_conversation_id(conv_id):
+            try:
+                conv_brain_root = (self.config.agy_brain_dir / conv_id).resolve()
+            except OSError:
+                conv_brain_root = None
+
+        def _parse_local_path(raw_target: str) -> Path | None:
+            t = raw_target.strip().strip("<>")
+            low = t.lower()
+            if low.startswith(("http://", "https://", "data:", "tg://")):
+                return None
+            if low.startswith("file://"):
+                t = urllib.parse.unquote(t[7:])
+                if os.name == "nt" and re.match(r"^/[A-Za-z]:/", t):
+                    t = t[1:]
+            p = Path(t)
+            if not p.is_absolute():
+                if ws_root is None:
+                    return None
+                p = ws_root / p
+            return p
+
+        def _is_valid_image_bytes(ext: str, data: bytes) -> bool:
+            if ext == ".png":
+                return data.startswith(b"\x89PNG\r\n\x1a\n")
+            if ext in (".jpg", ".jpeg"):
+                return data.startswith(b"\xff\xd8\xff")
+            if ext == ".webp":
+                return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+            return False
+
+        uploaded_resolved: set[Path] = set()
+        spans_to_strip: list[tuple[int, int]] = []
+        uploaded_count = 0
+
+        for m in img_re.finditer(text):
+            if uploaded_count >= max_images:
+                break
+            alt_text = m.group(1).strip()
+            raw_target = m.group(2)
+            cand = _parse_local_path(raw_target)
+            if cand is None:
+                continue
+            ext = cand.suffix.lower()
+            if ext not in allowed_exts:
+                continue
+            try:
+                if cand.is_symlink():
+                    log.warning("Refusing local Markdown image symlink: %s", cand)
+                    continue
+                resolved = cand.resolve()
+            except OSError:
+                continue
+
+            in_ws = ws_root is not None and resolved.is_relative_to(ws_root)
+            in_brain = conv_brain_root is not None and resolved.is_relative_to(conv_brain_root)
+            if not (in_ws or in_brain):
+                log.warning("Refusing local Markdown image outside workspace/brain: %s", resolved)
+                continue
+
+            if resolved in uploaded_resolved:
+                spans_to_strip.append((m.start(), m.end()))
+                continue
+
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_BINARY", 0)
+            )
+            data = b""
+            try:
+                fd = os.open(str(resolved), flags)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_bytes:
+                        continue
+                    chunks: list[bytes] = []
+                    total = 0
+                    while True:
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            chunks = []
+                            break
+                        chunks.append(chunk)
+                    data = b"".join(chunks)
+                finally:
+                    os.close(fd)
+            except OSError:
+                continue
+
+            if not data or not _is_valid_image_bytes(ext, data):
+                continue
+
+            try:
+                self.telegram.send_photo(
+                    chat_id,
+                    filename=resolved.name,
+                    content=data,
+                    caption=alt_text[:1024],
+                    thread_id=thread_id,
+                    disable_notification=disable_notification,
+                )
+            except Exception:
+                log.exception("Failed uploading local Markdown image %s via sendPhoto", resolved)
+                continue
+
+            uploaded_resolved.add(resolved)
+            uploaded_count += 1
+            spans_to_strip.append((m.start(), m.end()))
+
+        if not spans_to_strip:
+            return text
+
+        out_parts: list[str] = []
+        cursor = 0
+        for s_idx, e_idx in spans_to_strip:
+            out_parts.append(text[cursor:s_idx])
+            cursor = e_idx
+        out_parts.append(text[cursor:])
+        cleaned = "".join(out_parts)
+
+        # Strip companion broken `[label](file:///...same_image...)` links for uploaded images
+        def _clean_file_link(lm: re.Match[str]) -> str:
+            p = _parse_local_path(lm.group(2))
+            if p is not None:
+                try:
+                    if p.resolve() in uploaded_resolved:
+                        return ""
+                except OSError:
+                    pass
+            return lm.group(0)
+
+        cleaned = re.sub(r"\[([^\]]{0,200})\]\((file://[^)\s]+)\)", _clean_file_link, cleaned)
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+        return cleaned
 
     def _advance_watermark(self, binding_id: int, conv_id: str | None) -> None:
         if not conv_id:

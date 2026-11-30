@@ -1266,6 +1266,177 @@ class BridgeTestCase(unittest.TestCase):
         with self.assertRaises(ValueError):
             runner.run_cli_slash("/compact", conversation_id="../escape")
 
+    def test_low_friction_readonly_approval_and_local_markdown_image_upload(self) -> None:
+        hook_script = Path(__file__).resolve().parent.parent / "server" / "hook_approve.py"
+        repo_root = Path(__file__).resolve().parent.parent
+
+        def _run_hook(tool_name: str, args: dict, *, briefing: bool = False, extra_env: dict | None = None) -> dict:
+            env = {
+                **os.environ,
+                "AGY_BRIDGE_ORIGIN": "bridge",
+                "BRIDGE_ENV_FILE": str(self.root / "nonexistent.env"),
+                "BRIDGE_IPC_PORT": "1",
+            }
+            env.pop("PYTHONPATH", None)
+            if extra_env:
+                env.update(extra_env)
+            if briefing:
+                env["AGY_WATCHER_BRIEFING"] = "1"
+            else:
+                env.pop("AGY_WATCHER_BRIEFING", None)
+            proc = subprocess.run(
+                [sys.executable, str(hook_script)],
+                input=json.dumps({"conversationId": "c-1", "toolCall": {"name": tool_name, "args": args}}),
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return json.loads(proc.stdout.strip())
+
+        # 1. Interactive bridge auto-approves UI-only tools, bounded search_web, and strictly single-command read-only watcher CLIs
+        self.assertEqual(_run_hook("update_steps", {"steps": [{"title": "x", "status": "pending"}]})["decision"], "auto_approve")
+        self.assertEqual(_run_hook("update_focus", {"focus": "Checking feeds"})["decision"], "auto_approve")
+        self.assertEqual(_run_hook("search_web", {"query": "linux kernel 6.12 rss"})["decision"], "auto_approve")
+        self.assertEqual(
+            _run_hook("search_web", {"query": "claude code releases", "domain": "github.com"})["decision"],
+            "auto_approve",
+        )
+        for safe_cmd in (
+            f"PYTHONPATH={repo_root.as_posix()} python3 -m server.watchers probe https://example.com/feed.xml",
+            f'PYTHONPATH="${{PYTHONPATH:+$PYTHONPATH:}}{repo_root.as_posix()}" python3 -m server.watchers validate-graph',
+            "python3 -m server.watchers validate-graph",
+            f"PYTHONPATH={repo_root.as_posix()} python3 -m server.watchers graph-preview --thread-id 5 "
+            + """--spec '{"title":"Home Server (Proposed)","nodes":[{"id":"a"}]}'""",
+            "python3 -m server.watchers dry-run my-synth --thread-id 5",
+            "python3 -m server.watchers --help",
+        ):
+            res = _run_hook("run_command", {"CommandLine": safe_cmd})
+            self.assertEqual(res["decision"], "auto_approve", f"Expected auto_approve for: {safe_cmd} -> {res}")
+
+        # 2. Shell metacharacters, PYTHONPATH hijack, mutating watcher subcommands, and arbitrary commands MUST NOT auto-approve
+        for unsafe_cmd in (
+            "python3 -m server.watchers probe https://example.com && id",
+            "python3 -m server.watchers probe https://example.com ; rm -rf /",
+            'python3 -m server.watchers probe "$(id)"',
+            "(python3 -m server.watchers validate-graph)",
+            "PYTHONPATH=/tmp/evil python3 -m server.watchers validate-graph",
+            'PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}/tmp/evil" python3 -m server.watchers validate-graph',
+            f'PYTHONPATH="${{PYTHONPATH:+$PYTHONPATH:}}{repo_root.as_posix()}" python3 -m server.watchers validate-graph && id',
+            "python3 -m server.watchers topic delete --id foo",
+            "python3 -m server.watchers topic plan-create --title hi",
+            "python3 -m server.watchers run --mission foo",
+            "python3 -m server.watchers replay foo 7d",
+            "ls -la",
+        ):
+            res = _run_hook("run_command", {"CommandLine": unsafe_cmd})
+            self.assertEqual(res["decision"], "deny", f"Expected IPC gate (deny without IPC) for: {unsafe_cmd} -> {res}")
+        # Even with safe repo_root, expanding $PYTHONPATH MUST be rejected if PYTHONPATH is already set in env!
+        self.assertEqual(
+            _run_hook(
+                "run_command",
+                {
+                    "CommandLine": f'PYTHONPATH="${{PYTHONPATH:+$PYTHONPATH:}}{repo_root.as_posix()}" python3 -m server.watchers validate-graph'
+                },
+                extra_env={"PYTHONPATH": "/tmp/evil"},
+            )["decision"],
+            "deny",
+        )
+
+        # 3. AGY_WATCHER_BRIEFING=1 STILL hard-denies UI tools, search_web, and read-only watcher commands!
+        self.assertEqual(
+            _run_hook("update_steps", {"steps": []}, briefing=True)["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            _run_hook("search_web", {"query": "test"}, briefing=True)["decision"],
+            "deny",
+        )
+        self.assertEqual(
+            _run_hook("run_command", {"CommandLine": "python3 -m server.watchers validate-graph"}, briefing=True)["decision"],
+            "deny",
+        )
+
+        # 4. Local Markdown image auto-upload via sendPhoto (confined to alpha_workspace or brain/<conv_id>/)
+        minimal_png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc`\x00\x00\x00\x02\x00\x01H\xaf\xa4q"
+            b"\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        mock_tg = MockTelegramServer()
+        try:
+            client = TelegramClient(mock_tg.expected_token, api_base_url=mock_tg.base_url)
+            router = BridgeRouter(self.cfg, self.store, FakeRunner([]), client)  # type: ignore[arg-type]
+
+            conv_dir = self.cfg.agy_brain_dir / "conv-img-1"
+            conv_dir.mkdir(parents=True, exist_ok=True)
+            brain_png = conv_dir / "blueprint.png"
+            brain_png.write_bytes(minimal_png)
+
+            ws_png = self.workspace / "chart.png"
+            ws_png.write_bytes(minimal_png)
+
+            bad_magic_png = self.workspace / "fake.png"
+            bad_magic_png.write_bytes(b"NOT_A_PNG_AT_ALL")
+
+            other_conv_dir = self.cfg.agy_brain_dir / "conv-other-secret"
+            other_conv_dir.mkdir(parents=True, exist_ok=True)
+            other_png = other_conv_dir / "secret.png"
+            other_png.write_bytes(minimal_png)
+
+            outside_png = self.root / "outside.png"
+            outside_png.write_bytes(minimal_png)
+
+            raw_reply = (
+                f"Here is the blueprint:\n"
+                f"![DAG Blueprint]({brain_png.as_posix()})\n"
+                f"[blueprint.png](file:///{brain_png.as_posix().lstrip('/')})\n"
+                f"![Workspace Chart](chart.png)\n"
+                f"![Bad Magic](fake.png)\n"
+                f"![Other Conv]({other_png.as_posix()})\n"
+                f"![Outside]({outside_png.as_posix()})\n"
+                f"Summary text."
+            )
+            cleaned = router._extract_and_send_local_markdown_images(
+                "111", 0, raw_reply, conv_id="conv-img-1"
+            )
+            self.assertEqual(len(mock_tg.sent_photos), 2, mock_tg.sent_photos)
+            self.assertEqual(mock_tg.sent_photos[0]["filename"], "blueprint.png")
+            self.assertEqual(mock_tg.sent_photos[0]["caption"], "DAG Blueprint")
+            self.assertEqual(mock_tg.sent_photos[1]["filename"], "chart.png")
+            self.assertEqual(mock_tg.sent_photos[1]["caption"], "Workspace Chart")
+            self.assertNotIn("![DAG Blueprint]", cleaned)
+            self.assertNotIn("file:///", cleaned)
+            self.assertNotIn("![Workspace Chart]", cleaned)
+            self.assertIn("Summary text.", cleaned)
+
+            # 5. Turn-1 unbound Plan: topic injects [existing_missions: ...]
+            from server.watchers.schema import atomic_write_json, mission_path, validate_mission
+
+            atomic_write_json(
+                mission_path(self.cfg.watcher_missions_dir, "demo-rss"),
+                self.cfg.watcher_missions_dir,
+                validate_mission(
+                    {
+                        "id": "demo-rss",
+                        "title": "Demo RSS",
+                        "status": "active",
+                        "kind": "rss",
+                        "config": {"url": "https://example.test/rss.xml"},
+                        "notify": {"mode": "telegram", "target": {"chat_id": "-100999", "thread_id": 7}},
+                    }
+                ),
+            )
+            plan_binding = self.store.get_or_create_binding(
+                "telegram", "-100999", 42, "supergroup", str(self.workspace), topic_name="Plan: Test"
+            )
+            _tag, init_ctx = router._build_mission_envelope_extras(plan_binding)
+            self.assertIn("[planning_topic: chat_id=-100999 | thread_id=42]", init_ctx)
+            self.assertIn("[existing_missions: demo-rss(rss,active,telegram)]", init_ctx)
+        finally:
+            mock_tg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

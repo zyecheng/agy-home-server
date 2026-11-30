@@ -453,7 +453,21 @@ def main() -> int:
             print(json.dumps({"conversation_id": conv_id, "status": "SUCCESS", "response": ""}))
             return 0
 
-    if "[long]" in user_text:
+    if "[local_png]" in user_text:
+        png_file = brain_dir / conv_id / "preview.png"
+        png_file.parent.mkdir(parents=True, exist_ok=True)
+        png_file.write_bytes(
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc`\x00\x00\x00\x02\x00\x01H\xaf\xa4q"
+            b"\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        reply = (
+            f"Here is your diagram:\n"
+            f"![Local Diagram]({png_file.as_posix()})\n"
+            f"[preview.png](file:///{png_file.as_posix().lstrip('/')})\n"
+            f"Done!"
+        )
+    elif "[long]" in user_text:
         reply = (
             "Long Report Title — 中文测试 🚀\n"
             "Second summary line for two-line preview.\n\n"

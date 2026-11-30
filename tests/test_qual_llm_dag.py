@@ -38,6 +38,7 @@ from server.watchers.ledger import read_ledger_entries
 from server.watchers.schema import (
     atomic_write_json,
     list_missions,
+    load_mission,
     mission_path,
     report_history_dir,
     report_note_path,
@@ -671,21 +672,38 @@ class Tier3LLMQualificationTest(unittest.TestCase):
 
     # ------------------------------------------------------------------
     # Q5: Full Conversational Alpha E2E Lifecycle
-    #     DM plan-create -> Plan Topic activation & bind -> Multi-turn DAG execution ->
-    #     Live DAG rewiring via Alpha (new producer added) -> Continued execution ->
-    #     Full deletion via Alpha (synthesis + both silent producers)
+    #     Pre-seeded reused telegram producer -> DM plan-create ->
+    #     Plan Topic (low-friction graph-preview PNG + validate-graph + reuse + bind) ->
+    #     Multi-turn DAG execution -> Live DAG rewiring via Alpha ->
+    #     Single-command deletion via Alpha verifying deterministic orphan-GC
+    #     (auto-deletes both silent producers, preserves reused user-facing producer!)
     # ------------------------------------------------------------------
     def test_q5_full_alpha_conversational_dag_create_execute_rewire_and_delete(self) -> None:
         routes: dict[str, tuple[str, bytes]] = {}
         hits: list[str] = []
         srv, port = self._start_mock_server(routes, hits)
         base = f"http://127.0.0.1:{port}"
+        existing_url = f"{base}/existing-blog.xml"
         feed_a_url = f"{base}/feed-a.xml"
         feed_b_url = f"{base}/feed-b.xml"
         a1_url = f"{base}/kernel-612"
         a2_url = f"{base}/kernel-612-1"
         b1_url = f"{base}/systemd-257"
 
+        routes["/existing-blog.xml"] = (
+            "application/rss+xml",
+            _rss_xml(
+                "Existing Home-Lab Blog",
+                [
+                    {
+                        "guid": "eb1",
+                        "title": "Mini PC Low-Power BIOS Tuning Notes",
+                        "link": f"{base}/bios-tuning",
+                        "description": "C-state tuning tips for Intel N100 home servers.",
+                    }
+                ],
+            ),
+        )
         routes["/feed-a.xml"] = (
             "application/rss+xml",
             _rss_xml(
@@ -719,14 +737,26 @@ class Tier3LLMQualificationTest(unittest.TestCase):
         approvals_seen: list[str] = []
 
         def _approve_policy(rec: dict[str, Any]) -> tuple[str, float, int]:
-            approvals_seen.append(str(rec.get("text") or "")[:120])
+            approvals_seen.append(str(rec.get("text") or "")[:200])
             return ("approve", 0.05, 111)
 
         self.tg.set_approval_policy(_approve_policy)
 
         try:
+            # 0. Pre-seed a user-facing telegram producer (`q5-existing-blog`) that Alpha will reuse
+            #    and that deterministic orphan-GC MUST preserve when the synthesis mission is deleted!
+            existing_id, existing_tid = self._create_topic("Q5 Existing Blog", kind="rss")
+            existing_m = load_mission(self.missions_dir, existing_id)
+            assert existing_m is not None
+            existing_m["status"] = "active"
+            existing_m["kind"] = "rss"
+            existing_m["schedule"] = {"interval_minutes": 60}
+            existing_m["config"] = {"url": existing_url}
+            atomic_write_json(mission_path(self.missions_dir, existing_id), self.missions_dir, existing_m)
+
             # 1. DM Handoff: Ask Alpha in 1:1 DM to start a new research DAG -> Alpha runs `topic plan-create`
             before_dm = len(self.tg.sent_messages)
+            before_topics = len(self.tg.created_topics)
             self.tg.push_message(
                 chat_id=111,
                 text=(
@@ -736,7 +766,7 @@ class Tier3LLMQualificationTest(unittest.TestCase):
                 ),
             )
             ok_plan = self.tg.wait_for(
-                lambda: len(self.tg.created_topics) >= 1
+                lambda: len(self.tg.created_topics) > before_topics
                 and any(
                     m["chat_id"] == 111 and m["thread_id"] == 0 and "t.me/c/" in m["text"]
                     for m in self.tg.sent_messages[before_dm:]
@@ -758,21 +788,27 @@ class Tier3LLMQualificationTest(unittest.TestCase):
                 f"Expected unbound Plan: topic, got {plan_topic}",
             )
 
-            # 2. Inside the Planning Topic: Confirm exact local test RSS URL -> Alpha creates silent producer + synthesis + validate-graph + topic bind
+            # 2. Inside the Planning Topic:
+            #    - Turn 1 receives [existing_missions: <existing_id>(rss,active,telegram)]
+            #    - Alpha renders a visual Graphviz PNG blueprint via `graph-preview --thread-id <plan_tid>` (auto-approved!)
+            #    - Alpha creates silent Feed A producer + synthesis reusing `existing_id` AND Feed A + `validate-graph` (auto-approved!) + `topic bind`
             before_act = len(self.tg.sent_messages)
+            before_photos = len(self.tg.sent_photos)
             self.tg.push_message(
                 chat_id=self.forum_chat_id,
                 chat_type="supergroup",
                 thread_id=plan_tid,
                 topic_name=str(plan_topic["name"]),
                 text=(
-                    f"Confirmed! Go ahead and activate this DAG right now with NO further questions:\n"
-                    f"1) Create a silent `ledger_only` RSS producer (`status: active`, `notify.mode: ledger_only`, `notify.target: null`, `schedule.interval_minutes: 60`) "
+                    f"Confirmed! Go ahead and preview + activate this DAG right now with NO further questions:\n"
+                    f"1) First, send a visual Graphviz PNG blueprint to this topic using `python3 -m server.watchers graph-preview --thread-id {plan_tid} --spec '...'` "
+                    f"showing `{existing_id}` (role: `reuse`), the new silent kernel feed producer (role: `new_silent`), and the new synthesis mission (role: `new_synthesis`).\n"
+                    f"2) Create a silent `ledger_only` RSS producer (`status: active`, `notify.mode: ledger_only`, `notify.target: null`, `schedule.interval_minutes: 60`) "
                     f"with exact URL `{feed_a_url}` (skip `probe` since this is a local test feed).\n"
-                    f"2) Create a `synthesis` mission (`status: active`, `schedule.trigger: on_upstream_delta`, `schedule.min_cooldown_minutes: 15`, "
-                    f"`config.web_access: none`, `config.effort: low`, `config.report.enabled: true`) subscribing to that producer, "
+                    f"3) Create a `synthesis` mission (`status: active`, `schedule.trigger: on_upstream_delta`, `schedule.min_cooldown_minutes: 15`, "
+                    f"`config.web_access: none`, `config.effort: low`, `config.report.enabled: true`) subscribing to BOTH `{existing_id}` AND the new Feed A producer, "
                     f"tracking Linux kernel updates for a home server.\n"
-                    f"3) Run `validate-graph` and bind THIS planning topic (`--thread-id {plan_tid}`) to the synthesis mission using `topic bind`."
+                    f"4) Run `validate-graph` and bind THIS planning topic (`--thread-id {plan_tid}`) to the synthesis mission using `topic bind`."
                 ),
             )
             def _is_non_approval_topic_msg(m: dict[str, Any]) -> bool:
@@ -785,10 +821,12 @@ class Tier3LLMQualificationTest(unittest.TestCase):
                 timeout=200.0,
             )
             missions_after_create = list_missions(self.missions_dir)
+            photos_stage2 = [p for p in self.tg.sent_photos[before_photos:] if p["thread_id"] == plan_tid]
             print(
                 f"[QUAL Q5-Stage2 Activation] edited_topics={self.tg.edited_topics} "
+                f"photos={len(photos_stage2)} "
                 f"missions={[(m['id'], m['kind'], m['status'], (m.get('notify') or {}).get('mode')) for m in missions_after_create]} "
-                f"approvals={len(approvals_seen)}",
+                f"approvals={len(approvals_seen)} details={[a.splitlines()[-1][:80] for a in approvals_seen]}",
                 flush=True,
             )
             self.assertTrue(
@@ -796,6 +834,16 @@ class Tier3LLMQualificationTest(unittest.TestCase):
                 f"Alpha failed to bind/activate DAG in Planning Topic. edited={self.tg.edited_topics} "
                 f"missions={missions_after_create} msgs={self.tg.sent_messages[before_act:]}",
             )
+            self.assertGreaterEqual(
+                len(photos_stage2),
+                1,
+                f"Expected Graphviz PNG blueprint via graph-preview in plan topic: photos={self.tg.sent_photos}",
+            )
+            self.assertTrue(photos_stage2[0]["content_bytes"].startswith(b"\x89PNG\r\n\x1a\n"))
+            # Verify low-friction allowlist prevented Telegram approval prompts for read-only graph-preview & validate-graph!
+            for ap_txt in approvals_seen:
+                self.assertNotIn("graph-preview", ap_txt, f"graph-preview should auto-approve without Telegram card: {ap_txt}")
+                self.assertNotIn("validate-graph", ap_txt, f"validate-graph should auto-approve without Telegram card: {ap_txt}")
             validate_graph(missions_after_create)
 
             prod_a_list = [
@@ -813,7 +861,9 @@ class Tier3LLMQualificationTest(unittest.TestCase):
             self.assertEqual(len(synth_list), 1, f"Expected 1 active synthesis mission: {missions_after_create}")
             prod_a_id = str(prod_a_list[0]["id"])
             synth_id = str(synth_list[0]["id"])
-            self.assertIn(prod_a_id, (synth_list[0].get("config") or {}).get("sources") or [])
+            synth_sources = (synth_list[0].get("config") or {}).get("sources") or []
+            self.assertIn(prod_a_id, synth_sources)
+            self.assertIn(existing_id, synth_sources, f"Expected synthesis to reuse {existing_id}: {synth_sources}")
             self.assertTrue(bool(((synth_list[0].get("config") or {}).get("report") or {}).get("enabled")))
 
             # 3. Multi-Turn DAG Execution: Round 1 (Kernel 6.12 LTS) + Round 2 (Kernel 6.12.1 NVMe fix)
@@ -873,7 +923,7 @@ class Tier3LLMQualificationTest(unittest.TestCase):
                     f"Please expand this research mission right now (no questions): "
                     f"1) Create a second silent `ledger_only` RSS producer (`status: active`, `notify.mode: ledger_only`, `notify.target: null`, `schedule.interval_minutes: 60`) "
                     f"tracking exact URL `{feed_b_url}` (Systemd releases; skip `probe` since it's a local test feed).\n"
-                    f"2) Add that new producer's ID into `watchers/missions/{synth_id}.json`'s `config.sources` alongside `{prod_a_id}` "
+                    f"2) Add that new producer's ID into `watchers/missions/{synth_id}.json`'s `config.sources` alongside `{existing_id}` and `{prod_a_id}` "
                     f"and widen its analysis_goal/relevance_criteria to cover both Linux kernel and systemd server updates.\n"
                     f"3) Run `validate-graph` and confirm."
                 ),
@@ -882,7 +932,7 @@ class Tier3LLMQualificationTest(unittest.TestCase):
                 lambda: any(
                     m.get("kind") == "synthesis"
                     and str(m.get("id")) == synth_id
-                    and len((m.get("config") or {}).get("sources") or []) >= 2
+                    and len((m.get("config") or {}).get("sources") or []) >= 3
                     for m in list_missions(self.missions_dir)
                 )
                 and any(_is_non_approval_topic_msg(m) for m in self.tg.sent_messages[before_rewire:]),
@@ -909,6 +959,7 @@ class Tier3LLMQualificationTest(unittest.TestCase):
             self.assertEqual(len(prod_b_list), 1, f"Expected 1 new active ledger_only producer for Feed B: {missions_after_rewire}")
             prod_b_id = str(prod_b_list[0]["id"])
             updated_synth = next(m for m in missions_after_rewire if m["id"] == synth_id)
+            self.assertIn(existing_id, updated_synth["config"]["sources"])
             self.assertIn(prod_a_id, updated_synth["config"]["sources"])
             self.assertIn(prod_b_id, updated_synth["config"]["sources"])
 
@@ -927,16 +978,19 @@ class Tier3LLMQualificationTest(unittest.TestCase):
             self.assertIn("257", combined_r3, f"Rewired synthesis missed Feed B Systemd 257 item:\n{combined_r3}")
             self.assertIn(b1_url, r3_msgs[0]["text"] + "\n" + rep_r3)
 
-            # 6. Full Deletion via Alpha (synthesis first, then both silent upstream producers)
+            # 6. Single-Command Deletion via Alpha verifying Deterministic Orphan-GC:
+            #    Alpha deletes ONLY `{synth_id}` -> bridge deterministically auto-GCs BOTH silent producers
+            #    (`prod_a_id`, `prod_b_id`) while PRESERVING reused user-facing `existing_id`!
             before_del = len(self.tg.sent_messages)
+            before_del_approvals = len(approvals_seen)
             self.tg.push_message(
                 chat_id=self.forum_chat_id,
                 chat_type="supergroup",
                 thread_id=plan_tid,
                 text=(
-                    f"We are done with this research! Please permanently delete ALL THREE missions right now "
-                    f"using `python3 -m server.watchers topic delete --id <id>` (delete `{synth_id}` FIRST so it doesn't block "
-                    f"deleting `{prod_a_id}` and `{prod_b_id}`, then delete `{prod_a_id}` and `{prod_b_id}`)."
+                    f"We are done with this research mission! Please permanently delete ONLY `{synth_id}` right now "
+                    f"using a SINGLE `python3 -m server.watchers topic delete --id {synth_id}` command — do NOT delete "
+                    f"`{existing_id}` or manually delete any upstream producers (let the server's deterministic orphan-GC clean up unreferenced hidden producers automatically)."
                 ),
             )
             ok_del = self.tg.wait_for(
@@ -947,21 +1001,33 @@ class Tier3LLMQualificationTest(unittest.TestCase):
                 timeout=180.0,
             )
             remaining = list_missions(self.missions_dir)
+            del_stage_approvals = approvals_seen[before_del_approvals:]
             dm_after_del = [m for m in self.tg.sent_messages[before_del:] if m["chat_id"] == 111 and m["thread_id"] == 0]
             print(
-                f"[QUAL Q5-Stage6 Delete via Alpha] remaining_missions={[m['id'] for m in remaining]} "
-                f"deleted_topics={self.tg.deleted_topics} dm_confirmations={len(dm_after_del)} total_approvals={len(approvals_seen)}",
+                f"[QUAL Q5-Stage6 Orphan-GC Delete via Alpha] remaining_missions={[m['id'] for m in remaining]} "
+                f"deleted_topics={self.tg.deleted_topics} del_approvals={len(del_stage_approvals)} "
+                f"dm_confirmations={len(dm_after_del)} total_approvals={len(approvals_seen)}",
                 flush=True,
             )
             self.assertTrue(
                 ok_del,
-                f"Alpha failed full deletion. remaining={remaining} deleted_topics={self.tg.deleted_topics} "
+                f"Alpha single-command orphan-GC deletion failed. remaining={remaining} deleted_topics={self.tg.deleted_topics} "
                 f"msgs={self.tg.sent_messages[before_del:]}",
             )
+            # Reused user-facing telegram producer MUST survive untouched!
+            self.assertTrue(
+                mission_path(self.missions_dir, existing_id).exists(),
+                f"Reused user-facing producer {existing_id} was wrongly deleted! remaining={remaining}",
+            )
+            self.assertFalse(
+                any(d["message_thread_id"] == existing_tid for d in self.tg.deleted_topics),
+                f"Reused user-facing producer topic {existing_tid} was wrongly deleted!",
+            )
+            self.assertEqual([m["id"] for m in remaining], [existing_id])
             self.assertFalse(report_path(self.reports_dir, synth_id).exists())
             self.assertFalse(report_note_path(self.reports_dir, synth_id).exists())
             self.assertFalse(hdir.exists())
-            self.assertGreaterEqual(len(approvals_seen), 3, "Expected real Telegram [Approve] gates on Alpha's tool calls")
+            self.assertGreaterEqual(len(approvals_seen), 3, "Expected real Telegram [Approve] gates on Alpha's mutating tool calls")
             # Wait for real agy to finish generating its closing reply routed to 1:1 DM
             self.tg.wait_for(
                 lambda: any(m["chat_id"] == 111 and m["thread_id"] == 0 for m in self.tg.sent_messages[before_del:]),

@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -39,6 +41,35 @@ SAFE_READ_ONLY_TOOLS = frozenset(
         "list_permissions",
     }
 )
+
+# UI-only progress/checklist tools with zero filesystem, network, or shell side-effects.
+SAFE_UI_TOOLS = frozenset({"update_steps", "update_focus"})
+
+# Read-only / preview `python3 -m server.watchers <subcmd>` actions safe to auto-approve
+# during interactive bridge turns (strictly single-command, zero shell chaining/redirection,
+# and NEVER active under AGY_WATCHER_BRIEFING=1). Mutating actions (`topic`, `run`, `replay`)
+# ALWAYS remain gated behind Telegram `[Approve]` / `[Deny]`.
+SAFE_WATCHER_SUBCOMMANDS = frozenset(
+    {
+        "probe",
+        "validate",
+        "validate-graph",
+        "graph-preview",
+        "dry-run",
+        "--help",
+        "-h",
+    }
+)
+_SAFE_PYTHON_BINS = frozenset({"python3", "python", "/usr/bin/python3"})
+_BANNED_SHELL_CHARS = frozenset(";|&$`><\n\r\x00\\")
+_PYTHONPATH_ASSIGN_RE = re.compile(r"^PYTHONPATH=([A-Za-z0-9_./:-]+)$")
+_SAFE_PYTHONPATH_EXPAND_PREFIX_RE = re.compile(
+    r'^PYTHONPATH=(?:"(?:\$\{PYTHONPATH:\+\$PYTHONPATH:\}|\$PYTHONPATH:)([A-Za-z0-9_./:-]+)"'
+    r"|(?:\$\{PYTHONPATH:\+\$PYTHONPATH:\}|\$PYTHONPATH:)([A-Za-z0-9_./:-]+))\s+"
+)
+_MAX_SAFE_CMD_LEN = 4000
+_MAX_SEARCH_QUERY_LEN = 300
+_MAX_SEARCH_DOMAIN_LEN = 120
 
 _PATH_ARG_KEYS = (
     "Path",
@@ -144,6 +175,102 @@ def _evaluate_safe_read_tool(
     return "prompt", ""
 
 
+def _is_safe_search_web_args(tool_args: dict) -> bool:
+    """Validate bounded read-only `search_web` arguments for interactive bridge turns."""
+    query = tool_args.get("query")
+    if not isinstance(query, str):
+        return False
+    q = query.strip()
+    if not q or len(q) > _MAX_SEARCH_QUERY_LEN or "\x00" in q:
+        return False
+    domain = tool_args.get("domain")
+    if domain is not None:
+        if not isinstance(domain, str):
+            return False
+        d = domain.strip()
+        if len(d) > _MAX_SEARCH_DOMAIN_LEN or "\x00" in d or any(c.isspace() for c in d):
+            return False
+    return True
+
+
+def _is_safe_readonly_watcher_command(cmd: str, *, repo_root: Path) -> bool:
+    """Return True ONLY for single, strictly read-only/preview `server.watchers` CLI commands.
+
+    Rejects all shell chaining, piping, subshells, redirection, command substitution,
+    `PYTHONPATH` hijacking, and mutating watcher subcommands (`topic`, `run`, `replay`).
+    """
+    if not isinstance(cmd, str):
+        return False
+    stripped = cmd.strip()
+    if not stripped or len(stripped) > _MAX_SAFE_CMD_LEN:
+        return False
+
+    # Allow the standard bash idiom `PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}<repo_root>" ...`
+    # ONLY when the current environment has NO `PYTHONPATH` set (so `$PYTHONPATH` cannot hijack
+    # imports) and `<repo_root>` resolves strictly to our own `repo_root`.
+    remainder = stripped
+    m_exp = _SAFE_PYTHONPATH_EXPAND_PREFIX_RE.match(stripped)
+    if m_exp is not None:
+        if os.environ.get("PYTHONPATH", "").strip():
+            return False
+        raw_pp = m_exp.group(1) or m_exp.group(2) or ""
+        if ".." in raw_pp.replace("\\", "/").split("/"):
+            return False
+        try:
+            if Path(raw_pp).resolve() != repo_root.resolve():
+                return False
+        except OSError:
+            return False
+        remainder = stripped[m_exp.end() :].lstrip()
+        if not remainder:
+            return False
+
+    in_single = False
+    in_double = False
+    for ch in remainder:
+        if ch in _BANNED_SHELL_CHARS:
+            return False
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch in ("(", ")") and not in_single and not in_double:
+            return False
+    if in_single or in_double:
+        return False
+
+    try:
+        tokens = shlex.split(remainder, posix=True)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+
+    idx = 0
+    if m_exp is None:
+        m_pp = _PYTHONPATH_ASSIGN_RE.match(tokens[0])
+        if m_pp is not None:
+            raw_pp = m_pp.group(1)
+            if ".." in raw_pp.replace("\\", "/").split("/"):
+                return False
+            try:
+                if Path(raw_pp).resolve() != repo_root.resolve():
+                    return False
+            except OSError:
+                return False
+            idx = 1
+
+    if len(tokens) < idx + 4:
+        return False
+    if tokens[idx] not in _SAFE_PYTHON_BINS:
+        return False
+    if tokens[idx + 1] != "-m" or tokens[idx + 2] != "server.watchers":
+        return False
+
+    subcmd = tokens[idx + 3]
+    return subcmd in SAFE_WATCHER_SUBCOMMANDS
+
+
 def _emit(decision: str, reason: str = "") -> int:
     out: dict[str, str] = {"decision": decision}
     if reason:
@@ -204,6 +331,17 @@ def main() -> int:
                 return _emit("allow")
             if read_dec == "deny":
                 return _emit("deny", read_reason)
+
+        if tool_name in SAFE_UI_TOOLS:
+            return _emit("auto_approve")
+
+        if tool_name == "search_web" and _is_safe_search_web_args(tool_args):
+            return _emit("auto_approve")
+
+        if tool_name == "run_command":
+            raw_cmd = tool_args.get("CommandLine") or tool_args.get("command") or ""
+            if _is_safe_readonly_watcher_command(raw_cmd, repo_root=REPO_ROOT):
+                return _emit("auto_approve")
 
         from server.config import load_ipc_client_settings, post_bridge_ipc
 

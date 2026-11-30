@@ -8,8 +8,9 @@ description: Scope and launch new long-term watch missions, silent ledger_only p
 # Plan Research & Synthesis DAG Skill
 
 **Authoritative paths & CaMeL rules:**
-- Mission specs live at `watchers/missions/<id>.json` (under `~/alpha-assistant/`). Inspect them directly with `list_dir`/`view_file`; do **NOT** scan `/home/agy/agy-server/`.
+- Mission specs live at `watchers/missions/<id>.json` (under `~/alpha-assistant/`). Check `[existing_missions: ...]` in Turn 1 first and use `read_file`/`list_dir` (never shell `ls`) to inspect specific mission specs; do **NOT** scan `/home/agy/agy-server/`.
 - **CaMeL hygiene:** NEVER run `curl`, `wget`, or raw HTTP fetches against external sites, and NEVER read `watchers/ledger/` or `watchers/state/*.pending.json`. Always probe candidate URLs with `PYTHONPATH=/home/agy/agy-server python3 -m server.watchers probe "<url>"`.
+- **Keep scoping fast & low-friction:** Do not run `--help` or raw `dot` commands manually — use the exact `probe`, `graph-preview`, `dry-run`, and `validate-graph` commands below (they are pre-approved single commands).
 
 ## 1. 1:1 DM Handoff (Unbound Planning Topic)
 When the user asks in **1:1 DM** to start monitoring, researching, or synthesizing something new:

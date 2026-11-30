@@ -313,6 +313,35 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
         self.assertIn("Long Report Title — 中文测试 🚀", doc["caption"])
         self.assertIn("Full reply attached as .md", doc["caption"])
 
+        # 4b. Local Markdown image in brain/<conv_id>/ auto-uploads via sendPhoto & strips file:// link
+        before_png_msgs = len(self.tg.sent_messages)
+        self.tg.push_message(chat_id=111, text="[local_png]")
+        ok = self.tg.wait_for(
+            lambda: len(self.tg.sent_photos) >= 1
+            and any("Here is your diagram:" in m["text"] and "Done!" in m["text"] for m in self.tg.sent_messages[before_png_msgs:]),
+            timeout=15.0,
+        )
+        self.assertTrue(ok, f"Local Markdown PNG auto-upload failed. photos={self.tg.sent_photos} msgs={self.tg.sent_messages[before_png_msgs:]}")
+        self.assertEqual(self.tg.sent_photos[-1]["filename"], "preview.png")
+        self.assertEqual(self.tg.sent_photos[-1]["caption"], "Local Diagram")
+        self.assertTrue(self.tg.sent_photos[-1]["content_bytes"].startswith(b"\x89PNG\r\n\x1a\n"))
+        png_reply = next(m["text"] for m in self.tg.sent_messages[before_png_msgs:] if "Here is your diagram:" in m["text"])
+        self.assertNotIn("file://", png_reply)
+        self.assertNotIn("![Local Diagram]", png_reply)
+
+        # 4c. Read-only `server.watchers validate-graph` auto-approves with ZERO Telegram approval cards
+        before_ro_msgs = len(self.tg.sent_messages)
+        self.tg.push_message(chat_id=111, text="[tool=run_command cmd=python3 -m server.watchers validate-graph]")
+        ok = self.tg.wait_for(
+            lambda: any("TOOL_APPROVED[" in m["text"] and "validate-graph" in m["text"] for m in self.tg.sent_messages[before_ro_msgs:]),
+            timeout=15.0,
+        )
+        self.assertTrue(ok, f"Read-only watcher CLI did not auto-approve: {self.tg.sent_messages[before_ro_msgs:]}")
+        self.assertFalse(
+            any("Approval required" in m["text"] for m in self.tg.sent_messages[before_ro_msgs:]),
+            f"Read-only watcher CLI unexpectedly triggered Telegram approval card: {self.tg.sent_messages[before_ro_msgs:]}",
+        )
+
         # 5. Real SSH session invoking real hook_notify.py PreInvocation + Stop -> silent mirror
         ssh_proc = self.bot.run_ssh_turn(conv_id, "ssh live check")
         self.assertEqual(ssh_proc.returncode, 0, ssh_proc.stderr)

@@ -238,11 +238,11 @@ def _dot_header(title: str) -> list[str]:
     safe_title = _html_esc(title, 80)
     return [
         "digraph research_dag {",
-        '  graph [rankdir=LR, dpi=180, bgcolor="#ffffff", pad="0.28", nodesep="0.38", ranksep="0.72", fontname="DejaVu Sans", labelloc="t", fontsize=13, fontcolor="#0f172a", label=<<b>'
+        '  graph [rankdir=LR, dpi=180, bgcolor="#ffffff", pad="0.28", nodesep="0.38", ranksep="0.72", fontname="WenQuanYi Zen Hei,DejaVu Sans", labelloc="t", fontsize=13, fontcolor="#0f172a", label=<<b>'
         + safe_title
         + "</b>>];",
-        '  node [shape=box, style="rounded,filled", fontname="DejaVu Sans", fontsize=10, margin="0.14,0.10", penwidth=1.5];',
-        '  edge [fontname="DejaVu Sans", fontsize=9, arrowsize=0.75, penwidth=1.4];',
+        '  node [shape=box, style="rounded,filled", fontname="WenQuanYi Zen Hei,DejaVu Sans", fontsize=10, margin="0.14,0.10", penwidth=1.5];',
+        '  edge [fontname="WenQuanYi Zen Hei,DejaVu Sans", fontsize=9, arrowsize=0.75, penwidth=1.4];',
     ]
 
 
