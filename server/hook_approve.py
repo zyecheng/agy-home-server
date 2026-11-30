@@ -268,7 +268,15 @@ def _is_safe_readonly_watcher_command(cmd: str, *, repo_root: Path) -> bool:
         return False
 
     subcmd = tokens[idx + 3]
-    return subcmd in SAFE_WATCHER_SUBCOMMANDS
+    if subcmd in SAFE_WATCHER_SUBCOMMANDS:
+        return True
+    # Allow strictly read-only `--help` / `-h` inspection on any subcommand path
+    # (e.g. `python3 -m server.watchers topic --help`, `... topic delete --help`)
+    tail = tokens[idx + 3 :]
+    if len(tail) >= 2 and tail[-1] in ("--help", "-h"):
+        if all(re.fullmatch(r"[a-z][a-z0-9-]*", t) for t in tail[:-1]):
+            return True
+    return False
 
 
 def _emit(decision: str, reason: str = "") -> int:

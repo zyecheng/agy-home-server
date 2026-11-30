@@ -128,6 +128,49 @@ def find_all_dependents(missions_dir: Path, mission_id: str) -> list[str]:
     return sorted(deps)
 
 
+def extract_mission_subgraph(
+    missions: list[dict[str, Any]],
+    mission_id: str,
+) -> list[dict[str, Any]]:
+    """Return the focused dependency subgraph for `mission_id`:
+    the target mission itself, all its transitive upstream sources, and all
+    transitive downstream consumers of `mission_id` (excluding unrelated sibling
+    consumers of shared upstreams).
+    """
+    by_id = {str(m["id"]): m for m in missions if isinstance(m, dict) and m.get("id")}
+    if mission_id not in by_id:
+        return []
+
+    included: set[str] = {mission_id}
+
+    up_queue: deque[str] = deque([mission_id])
+    while up_queue:
+        cur = up_queue.popleft()
+        m = by_id.get(cur)
+        if not m or m.get("kind") != "synthesis":
+            continue
+        for raw_src in (m.get("config") or {}).get("sources") or []:
+            src = str(raw_src).strip()
+            if src and src in by_id and src not in included:
+                included.add(src)
+                up_queue.append(src)
+
+    down_queue: deque[str] = deque([mission_id])
+    down_visited: set[str] = {mission_id}
+    while down_queue:
+        cur = down_queue.popleft()
+        for mid, m in by_id.items():
+            if mid in down_visited or m.get("kind") != "synthesis":
+                continue
+            srcs = [str(s).strip() for s in (m.get("config") or {}).get("sources") or []]
+            if cur in srcs:
+                down_visited.add(mid)
+                included.add(mid)
+                down_queue.append(mid)
+
+    return [by_id[mid] for mid in sorted(included)]
+
+
 def _format_schedule_short(mission: dict[str, Any]) -> str:
     sched = mission.get("schedule") or {}
     trig = str(sched.get("trigger") or "interval")
@@ -286,7 +329,11 @@ def render_live_dag_dot(
             seq = latest_seqs[mid]
             sched = _format_schedule_short(m)
 
-            if degraded:
+            if status == "scoping":
+                fill, border, style = "#fffbeb", "#d97706", "rounded,filled,dashed"
+                badge = f"DRAFT · {mode}"
+                badge_color = "#b45309"
+            elif degraded:
                 fill, border, style = "#fef2f2", "#dc2626", "rounded,filled"
                 badge = f"DEGRADED ({fails} fails)" if fails >= 2 else status.upper()
                 badge_color = "#dc2626"
@@ -327,20 +374,28 @@ def render_live_dag_dot(
                 extras.append(web_acc)
             extra_line = " · ".join(extras) if extras else "brief only"
 
-            if status != "active":
-                fill, border = "#f8fafc", "#94a3b8"
+            if status == "scoping":
+                fill, border, s_style = "#fffbeb", "#d97706", "rounded,filled,dashed"
+                s_badge = "SYNTHESIS · DRAFT (SCOPING)"
+                s_bcol = "#b45309"
+            elif status != "active":
+                fill, border, s_style = "#f8fafc", "#94a3b8", "rounded,filled"
+                s_badge = f"SYNTHESIS · {status.upper()}"
+                s_bcol = "#475569"
             else:
-                fill, border = "#eff6ff", "#2563eb"
+                fill, border, s_style = "#eff6ff", "#2563eb", "rounded,filled"
+                s_badge = f"SYNTHESIS · {status.upper()}"
+                s_bcol = "#1d4ed8"
 
             nid = _dot_node_id("s", sid)
             label = (
                 f"<<b>{_html_esc(sid, 40)}</b>"
-                f'<br/><font point-size="8.5" color="#1d4ed8">SYNTHESIS · {_html_esc(status.upper(), 16)}</font>'
+                f'<br/><font point-size="8.5" color="{s_bcol}">{_html_esc(s_badge, 32)}</font>'
                 f'<br/><font point-size="8.5" color="#334155">{_html_esc(sched, 28)}</font>'
                 f'<br/><font point-size="8" color="#475569">{_html_esc(extra_line, 44)}</font>>'
             )
             lines.append(
-                f'    {nid} [label={label}, fillcolor="{fill}", color="{border}", penwidth=2.0];'
+                f'    {nid} [label={label}, fillcolor="{fill}", color="{border}", style="{s_style}", penwidth=2.0];'
             )
         lines.append("  }")
 
@@ -365,14 +420,19 @@ def render_live_dag_dot(
             p_st = states[src]
             p_nid = _dot_node_id("s" if pm.get("kind") == "synthesis" else "p", src)
             fails = int(p_st.get("consecutive_failures") or 0)
-            p_degraded = (str(pm.get("status") or "") != "active") or (fails >= 2)
+            p_status = str(pm.get("status") or "")
+            p_degraded = (p_status not in ("active", "scoping")) or (fails >= 2)
             cur_seq = int(cursors.get(src, 0))
             unread = (
                 len(read_ledger_entries(ledger_dir, src, after_seq=cur_seq))
                 if src in cursors
                 else latest_seqs[src]
             )
-            if p_degraded:
+            if p_status == "scoping" or str(sm.get("status") or "") == "scoping":
+                lines.append(
+                    f'  {p_nid} -> {s_nid} [label=" draft", color="#d97706", fontcolor="#b45309", style="dashed"];'
+                )
+            elif p_degraded:
                 elabel = f" stale (+{unread})" if unread > 0 else " stale!"
                 lines.append(
                     f'  {p_nid} -> {s_nid} [label="{_html_esc(elabel, 24)}", color="#dc2626", fontcolor="#dc2626", style="dashed"];'

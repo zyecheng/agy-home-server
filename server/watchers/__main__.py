@@ -23,6 +23,7 @@ def _cmd_topic(args: argparse.Namespace) -> int:
     action_map = {
         "plan-create": "plan_create",
         "plan-close": "plan_close",
+        "plan-delete": "plan_delete",
     }
     action = action_map.get(args.action, args.action)
     payload: dict[str, object] = {"action": action}
@@ -41,12 +42,18 @@ def _cmd_topic(args: argparse.Namespace) -> int:
             payload["chat_id"] = args.chat_id
         if args.title:
             payload["title"] = args.title
+        if getattr(args, "no_graph", False):
+            payload["no_graph"] = True
     elif action == "plan_close":
         payload["thread_id"] = args.thread_id
         if args.chat_id:
             payload["chat_id"] = args.chat_id
         if args.summary:
             payload["summary"] = args.summary
+    elif action == "plan_delete":
+        payload["thread_id"] = args.thread_id
+        if args.chat_id:
+            payload["chat_id"] = args.chat_id
     else:
         payload["mission_id"] = args.id
         if getattr(args, "force", False):
@@ -83,12 +90,13 @@ def main(argv: list[str] | None = None) -> int:
 
     b_p = topic_sub.add_parser(
         "bind",
-        help="Bind an unbound Planning Topic in-place to a mission and rename it",
+        help="Bind an unbound Planning Topic in-place to a mission, rename it, and send its DAG graph",
     )
     b_p.add_argument("--id", required=True)
     b_p.add_argument("--thread-id", type=int, required=True)
     b_p.add_argument("--chat-id", default="")
     b_p.add_argument("--title", default="")
+    b_p.add_argument("--no-graph", action="store_true", help="Skip auto-sending the mission DAG PNG")
 
     pcl_p = topic_sub.add_parser(
         "plan-close",
@@ -97,6 +105,13 @@ def main(argv: list[str] | None = None) -> int:
     pcl_p.add_argument("--thread-id", type=int, required=True)
     pcl_p.add_argument("--chat-id", default="")
     pcl_p.add_argument("--summary", default="")
+
+    pdel_p = topic_sub.add_parser(
+        "plan-delete",
+        help="Permanently delete an unbound Planning Topic (Telegram topic + DB binding)",
+    )
+    pdel_p.add_argument("--thread-id", type=int, required=True)
+    pdel_p.add_argument("--chat-id", default="")
 
     c_p = topic_sub.add_parser("create", help="Create a Mission Forum Topic and draft mission")
     c_p.add_argument("--title", required=True)
@@ -148,6 +163,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Validate all mission specs and DAG topology (acyclicity, sources, max depth)",
     )
     vg_p.add_argument("--missions-dir", default="", help="Optional missions directory override")
+    vg_p.add_argument(
+        "--preview-thread-id",
+        type=int,
+        default=0,
+        help="Optional Forum Topic thread_id to auto-upload the validated DAG PNG preview to",
+    )
+    vg_p.add_argument(
+        "--mission",
+        default="",
+        help="Optional mission ID to focus the --preview-thread-id graph on its dependency subgraph",
+    )
 
     rep_p = sub.add_parser(
         "replay",
@@ -182,9 +208,10 @@ def main(argv: list[str] | None = None) -> int:
 
     gp_p = sub.add_parser(
         "graph-preview",
-        help="Render a Graphviz PNG of a proposed blueprint (--spec) or live DAG and send it to Telegram",
+        help="Render a Graphviz PNG of a proposed blueprint (--spec), mission subgraph (--mission), or live DAG and send it to Telegram",
     )
     gp_p.add_argument("--thread-id", type=int, default=0, help="Target Forum Topic thread_id (0 = primary DM)")
+    gp_p.add_argument("--mission", default="", help="Optional mission ID to render only its dependency subgraph from disk")
     gp_p.add_argument("--spec", default="", help="JSON blueprint object: {title, nodes:[{id,kind,schedule,role,sources,...}]}")
     gp_p.add_argument("--caption", default="", help="Optional Telegram photo caption")
 
@@ -247,17 +274,29 @@ def main(argv: list[str] | None = None) -> int:
         except MissionValidationError as exc:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
             return 1
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "mission_count": len(missions),
-                    "topo_order": graph["topo_order"],
-                    "depths": graph["depths"],
-                },
-                indent=2,
+        out_vg: dict[str, object] = {
+            "ok": True,
+            "mission_count": len(missions),
+            "topo_order": graph["topo_order"],
+            "depths": graph["depths"],
+        }
+        if getattr(ns, "preview_thread_id", 0) > 0:
+            url_host, ipc_port, token_path, _timeout = load_ipc_client_settings(repo_root)
+            gp_payload: dict[str, object] = {"thread_id": int(ns.preview_thread_id)}
+            if getattr(ns, "mission", "").strip():
+                gp_payload["mission_id"] = str(ns.mission).strip()
+            p_code, p_body = post_bridge_ipc(
+                url_host,
+                ipc_port,
+                token_path,
+                "/watcher/graph-preview",
+                gp_payload,
+                timeout=30.0,
             )
-        )
+            out_vg["preview_sent"] = bool(p_code == 200 and p_body.get("ok"))
+            if not out_vg["preview_sent"]:
+                out_vg["preview_error"] = str(p_body.get("error") or f"HTTP {p_code}")
+        print(json.dumps(out_vg, indent=2))
         return 0
     if ns.cmd == "replay":
         from .runner import reset_synthesis_cursors
@@ -324,6 +363,8 @@ def main(argv: list[str] | None = None) -> int:
         payload: dict[str, object] = {}
         if ns.thread_id:
             payload["thread_id"] = ns.thread_id
+        if getattr(ns, "mission", "").strip():
+            payload["mission_id"] = str(ns.mission).strip()
         if ns.caption:
             payload["caption"] = ns.caption
         if ns.spec.strip():

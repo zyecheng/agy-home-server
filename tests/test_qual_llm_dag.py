@@ -1041,6 +1041,217 @@ class Tier3LLMQualificationTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    # ------------------------------------------------------------------
+    # Q6: Unstarted Plan Topic Permanent Delete (`topic plan-delete`) +
+    #     Deterministic Disk-Backed Preview (`validate-graph --preview-thread-id`) +
+    #     Auto-Graph on `topic bind` + Dynamic `/watch graph` Regeneration
+    # ------------------------------------------------------------------
+    def test_q6_plan_delete_and_deterministic_auto_graph_lifecycle(self) -> None:
+        routes: dict[str, tuple[str, bytes]] = {}
+        hits: list[str] = []
+        srv, port = self._start_mock_server(routes, hits)
+        base = f"http://127.0.0.1:{port}"
+        feed_url = f"{base}/home-server.xml"
+        routes["/home-server.xml"] = (
+            "application/rss+xml",
+            _rss_xml(
+                "Home Server Notes",
+                [
+                    {
+                        "guid": "hs1",
+                        "title": "Ubuntu 24.04.5 LTS Kernel HWE Update",
+                        "link": f"{base}/hwe",
+                        "description": "Hardware enablement stack update for Mini PCs.",
+                    }
+                ],
+            ),
+        )
+
+        approvals_seen: list[str] = []
+
+        def _approve_policy(rec: dict[str, Any]) -> tuple[str, float, int]:
+            approvals_seen.append(str(rec.get("text") or "")[:200])
+            return ("approve", 0.05, 111)
+
+        self.tg.set_approval_policy(_approve_policy)
+
+        try:
+            # Part A1: DM -> create an unstarted Planning Topic (Chinese prompt)
+            before_dm1 = len(self.tg.sent_messages)
+            before_topics1 = len(self.tg.created_topics)
+            self.tg.push_message(
+                chat_id=111,
+                text="帮我建一个长期追踪任务，跟踪 Ubuntu 家庭服务器更新，先建一个规划话题给我链接。",
+            )
+            ok_p1 = self.tg.wait_for(
+                lambda: len(self.tg.created_topics) > before_topics1
+                and any(
+                    m["chat_id"] == 111 and m["thread_id"] == 0 and "t.me/c/" in m["text"]
+                    for m in self.tg.sent_messages[before_dm1:]
+                ),
+                timeout=120.0,
+            )
+            self.assertTrue(ok_p1, f"Q6-A1 plan-create failed: msgs={self.tg.sent_messages[before_dm1:]}")
+            plan1_tid = int(self.tg.created_topics[-1]["message_thread_id"])
+            print(
+                f"\n[QUAL Q6-PartA1 Plan Created] tid={plan1_tid} approvals={len(approvals_seen)}",
+                flush=True,
+            )
+
+            # Part A2: Ask Alpha in DM to PERMANENTLY DELETE that unstarted planning topic -> MUST call `topic plan-delete`!
+            before_pdel = len(self.tg.sent_messages)
+            before_pdel_ap = len(approvals_seen)
+            self.tg.push_message(
+                chat_id=111,
+                text="帮我永久删除刚才这个还没开始的任务话题吧（不要只是关闭，直接彻底删除）。",
+            )
+            ok_pdel = self.tg.wait_for(
+                lambda: any(d["message_thread_id"] == plan1_tid for d in self.tg.deleted_topics)
+                and any(
+                    m["chat_id"] == 111
+                    and m["thread_id"] == 0
+                    and not str(m.get("text") or "").startswith("Approval required")
+                    for m in self.tg.sent_messages[before_pdel:]
+                ),
+                timeout=120.0,
+            )
+            pdel_approvals = approvals_seen[before_pdel_ap:]
+            print(
+                f"[QUAL Q6-PartA2 Plan Deleted via Alpha] deleted_topics={self.tg.deleted_topics} "
+                f"pdel_approvals={len(pdel_approvals)} details={[a.splitlines()[-1][:80] for a in pdel_approvals]}",
+                flush=True,
+            )
+            self.assertTrue(
+                ok_pdel,
+                f"Q6-A2 Alpha failed to permanently delete unstarted Plan topic {plan1_tid}. "
+                f"deleted={self.tg.deleted_topics} closed={self.tg.closed_topics} msgs={self.tg.sent_messages[before_pdel:]}",
+            )
+            # Low-friction guarantee: deleting an unstarted Plan topic should take <= 2 approval taps (ideally 1: `topic plan-delete`)
+            self.assertLessEqual(
+                len(pdel_approvals),
+                2,
+                f"Too many approval prompts to delete unstarted Plan topic: {pdel_approvals}",
+            )
+
+            # Part B1: Create a 2nd Planning Topic, then draft scoping JSONs + `validate-graph --preview-thread-id`
+            before_topics2 = len(self.tg.created_topics)
+            before_dm2 = len(self.tg.sent_messages)
+            self.tg.push_message(
+                chat_id=111,
+                text="再帮我新建一个规划话题，追踪家庭服务器系统更新（给我新话题链接）。",
+            )
+            ok_p2 = self.tg.wait_for(
+                lambda: len(self.tg.created_topics) > before_topics2
+                and any(
+                    m["chat_id"] == 111 and m["thread_id"] == 0 and "t.me/c/" in m["text"]
+                    for m in self.tg.sent_messages[before_dm2:]
+                ),
+                timeout=120.0,
+            )
+            self.assertTrue(ok_p2, f"Q6-B1 plan-create #2 failed: msgs={self.tg.sent_messages[before_dm2:]}")
+            plan2_topic = self.tg.created_topics[-1]
+            plan2_tid = int(plan2_topic["message_thread_id"])
+
+            def _is_non_approval_p2(m: dict[str, Any]) -> bool:
+                txt = str(m.get("text") or "")
+                return m.get("thread_id") == plan2_tid and not txt.startswith("Approval required")
+
+            before_prev_msgs = len(self.tg.sent_messages)
+            before_prev_photos = len(self.tg.sent_photos)
+            before_prev_ap = len(approvals_seen)
+            self.tg.push_message(
+                chat_id=self.forum_chat_id,
+                chat_type="supergroup",
+                thread_id=plan2_tid,
+                topic_name=str(plan2_topic["name"]),
+                text=(
+                    f"先不要正式激活！请先把方案写成 `status: \"scoping\"` 草稿 JSON（不要问问题，也不要跑 `probe`）：\n"
+                    f"1) 隐藏 RSS 源 `q6-hs-rss`（`status: \"scoping\"`, `notify.mode: \"ledger_only\"`, `notify.target: null`, `url: \"{feed_url}\"`）\n"
+                    f"2) 汇总任务 `q6-hs-radar`（`status: \"scoping\"`, `kind: \"synthesis\"`, `config.sources: [\"q6-hs-rss\"]`, `config.report.enabled: true`）\n"
+                    f"3) 运行 `validate-graph --preview-thread-id {plan2_tid} --mission q6-hs-radar` 直接从磁盘把草稿依赖图 PNG 发到这里给我确认（不要单独手写 `graph-preview --spec`）。"
+                ),
+            )
+            ok_prev = self.tg.wait_for(
+                lambda: any(
+                    p["thread_id"] == plan2_tid and p["content_bytes"].startswith(b"\x89PNG\r\n\x1a\n")
+                    for p in self.tg.sent_photos[before_prev_photos:]
+                )
+                and any(_is_non_approval_p2(m) for m in self.tg.sent_messages[before_prev_msgs:]),
+                timeout=180.0,
+            )
+            prev_photos = [p for p in self.tg.sent_photos[before_prev_photos:] if p["thread_id"] == plan2_tid]
+            prev_approvals = approvals_seen[before_prev_ap:]
+            print(
+                f"[QUAL Q6-PartB1 Scoping Preview] photos={len(prev_photos)} "
+                f"filenames={[p['filename'] for p in prev_photos]} approvals={len(prev_approvals)}",
+                flush=True,
+            )
+            self.assertTrue(
+                ok_prev,
+                f"Q6-B1 disk-backed validate-graph --preview-thread-id failed. photos={self.tg.sent_photos} msgs={self.tg.sent_messages[before_prev_msgs:]}",
+            )
+            self.assertEqual(prev_photos[-1]["filename"], "dag-q6-hs-radar.png")
+            for ap_txt in prev_approvals:
+                self.assertNotIn("validate-graph", ap_txt, f"validate-graph --preview-thread-id should auto-approve: {ap_txt}")
+
+            # Part B2: Confirm activation -> Alpha flips to active & calls `topic bind` ONLY (NO separate `graph-preview`)
+            #          Verify `topic bind` AUTOMATICALLY uploads the active mission's DAG PNG!
+            before_act_msgs = len(self.tg.sent_messages)
+            before_act_photos = len(self.tg.sent_photos)
+            self.tg.push_message(
+                chat_id=self.forum_chat_id,
+                chat_type="supergroup",
+                thread_id=plan2_tid,
+                text=(
+                    f"方案没问题，现在正式启动！把 `q6-hs-rss` 和 `q6-hs-radar` 的 `status` 改成 `active`，"
+                    f"然后运行 `topic bind --id q6-hs-radar --thread-id {plan2_tid}` 绑定当前话题即可（不需要再手动跑 `graph-preview`，`topic bind` 会自动出图）。"
+                ),
+            )
+            ok_act = self.tg.wait_for(
+                lambda: any(e["message_thread_id"] == plan2_tid for e in self.tg.edited_topics)
+                and any(
+                    p["thread_id"] == plan2_tid and p["filename"] == "dag-q6-hs-radar.png"
+                    for p in self.tg.sent_photos[before_act_photos:]
+                )
+                and any(_is_non_approval_p2(m) for m in self.tg.sent_messages[before_act_msgs:]),
+                timeout=180.0,
+            )
+            act_photos = [p for p in self.tg.sent_photos[before_act_photos:] if p["thread_id"] == plan2_tid]
+            print(
+                f"[QUAL Q6-PartB2 Auto-Graph on Bind] edited={self.tg.edited_topics} act_photos={len(act_photos)}",
+                flush=True,
+            )
+            self.assertTrue(
+                ok_act,
+                f"Q6-B2 topic bind auto-graph failed. edited={self.tg.edited_topics} photos={act_photos} msgs={self.tg.sent_messages[before_act_msgs:]}",
+            )
+
+            # Part B3: Dynamic 0-LLM `/watch graph` inside the bound topic regenerates focused PNG,
+            #          followed by 0-LLM `/watch delete` verifying deterministic orphan-GC!
+            before_wg_photos = len(self.tg.sent_photos)
+            self.tg.push_message(chat_id=self.forum_chat_id, chat_type="supergroup", thread_id=plan2_tid, text="/watch graph")
+            ok_wg = self.tg.wait_for(
+                lambda: len(self.tg.sent_photos) >= before_wg_photos + 1
+                and self.tg.sent_photos[-1]["thread_id"] == plan2_tid
+                and self.tg.sent_photos[-1]["filename"] == "dag-q6-hs-radar.png",
+                timeout=15.0,
+            )
+            self.assertTrue(ok_wg, f"Q6-B3 zero-LLM /watch graph failed: {self.tg.sent_photos}")
+
+            before_wd_msgs = len(self.tg.sent_messages)
+            self.tg.push_message(chat_id=self.forum_chat_id, chat_type="supergroup", thread_id=plan2_tid, text="/watch delete")
+            ok_wd = self.tg.wait_for(
+                lambda: not mission_path(self.missions_dir, "q6-hs-radar").exists()
+                and not mission_path(self.missions_dir, "q6-hs-rss").exists()
+                and any(d["message_thread_id"] == plan2_tid for d in self.tg.deleted_topics)
+                and any(m["chat_id"] == 111 and "[Watch Deleted]" in m["text"] for m in self.tg.sent_messages[before_wd_msgs:]),
+                timeout=15.0,
+            )
+            self.assertTrue(ok_wd, f"Q6-B3 /watch delete orphan-GC failed: {self.tg.sent_messages[before_wd_msgs:]}")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1462,10 +1462,39 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
             )
             self.assertTrue(ok_cmds, f"DAG Telegram commands failed: msgs={self.tg.sent_messages[-6:]} photos={len(self.tg.sent_photos)}")
 
-            # Visual Planning Blueprint preview IPC (/watcher/graph-preview)
-            if has_dot:
-                from server.config import post_bridge_ipc
+            # Visual Planning Blueprint preview IPC, CLI validate-graph --preview-thread-id,
+            # auto-graph on `topic bind`, `/watch graph`, and `/watch delete` inside an unbound Plan: topic
+            from server.config import post_bridge_ipc
 
+            # 1) Unbound `Plan:` topic deleted via zero-LLM `/watch delete` -> deleteForumTopic + DM notice
+            c_pdel, b_pdel = post_bridge_ipc(
+                "127.0.0.1",
+                self.bot.ipc_port,
+                self.bot.token_path,
+                "/watcher/topic",
+                {"action": "plan_create", "title": "Cancel Unstarted Plan"},
+            )
+            self.assertEqual(c_pdel, 200, b_pdel)
+            cancel_tid = int(b_pdel["thread_id"])
+            before_pdel_msgs = len(self.tg.sent_messages)
+            self.tg.push_message(
+                chat_id=forum_chat_id,
+                chat_type="supergroup",
+                thread_id=cancel_tid,
+                text="/watch delete",
+            )
+            ok_pdel = self.tg.wait_for(
+                lambda: any(d["message_thread_id"] == cancel_tid for d in self.tg.deleted_topics)
+                and any(
+                    m["chat_id"] == 111 and "[Plan Deleted]" in m["text"]
+                    for m in self.tg.sent_messages[before_pdel_msgs:]
+                ),
+                timeout=10.0,
+            )
+            self.assertTrue(ok_pdel, f"In-topic /watch delete on unbound Plan: failed: {self.tg.sent_messages[before_pdel_msgs:]}")
+
+            # 2) `/watch graph` (focused subgraph PNG + ASCII) + CLI `validate-graph --preview-thread-id` + `topic bind` auto-graph
+            if has_dot:
                 before_gp = len(self.tg.sent_photos)
                 c_gp, b_gp = post_bridge_ipc(
                     "127.0.0.1",
@@ -1474,19 +1503,79 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
                     "/watcher/graph-preview",
                     {
                         "thread_id": 701,
-                        "spec": {
-                            "title": "Blueprint Preview Test",
-                            "nodes": [
-                                {"id": "dag-rss-a", "kind": "rss", "schedule": "6h", "role": "reuse"},
-                                {"id": "dag-synth-1", "kind": "synthesis", "schedule": "Sun 18:00", "role": "new_synthesis", "report": True, "sources": ["dag-rss-a"]},
-                            ],
-                        },
+                        "mission_id": "dag-synth-1",
                     },
                 )
                 self.assertEqual(c_gp, 200, b_gp)
                 self.assertTrue(b_gp["ok"])
                 self.assertGreater(len(self.tg.sent_photos), before_gp)
+                self.assertEqual(self.tg.sent_photos[-1]["filename"], "dag-dag-synth-1.png")
                 self.assertTrue(self.tg.sent_photos[-1]["content_bytes"].startswith(b"\x89PNG\r\n\x1a\n"))
+
+                # CLI `validate-graph --preview-thread-id 701 --mission dag-synth-1` auto-uploads focused PNG from disk
+                cli_vg_env = dict(os.environ)
+                cli_vg_env["BRIDGE_ENV_FILE"] = str(self.bot.env_file)
+                cli_vg_env["BRIDGE_IPC_PORT"] = str(self.bot.ipc_port)
+                cli_vg_env["BRIDGE_IPC_TOKEN_PATH"] = str(self.bot.token_path)
+                before_vg_photos = len(self.tg.sent_photos)
+                p_vg = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "server.watchers",
+                        "validate-graph",
+                        "--preview-thread-id",
+                        "701",
+                        "--mission",
+                        "dag-synth-1",
+                    ],
+                    cwd=str(REPO_ROOT),
+                    env=cli_vg_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(p_vg.returncode, 0, p_vg.stderr)
+                vg_json = json.loads(p_vg.stdout)
+                self.assertTrue(vg_json["ok"] and vg_json.get("preview_sent"), vg_json)
+                self.assertEqual(len(self.tg.sent_photos), before_vg_photos + 1)
+
+                # Zero-LLM `/watch graph dag-synth-1` and `/watch graph dag-synth-1 ascii`
+                before_wg_photos = len(self.tg.sent_photos)
+                before_wg_msgs = len(self.tg.sent_messages)
+                self.tg.push_message(chat_id=111, text="/watch graph dag-synth-1")
+                self.tg.push_message(chat_id=111, text="/watch graph dag-synth-1 ascii")
+                ok_wg = self.tg.wait_for(
+                    lambda: len(self.tg.sent_photos) >= before_wg_photos + 1
+                    and any("dag-synth-1" in m["text"] and "Synthesis Pipelines:" in m["text"] for m in self.tg.sent_messages[before_wg_msgs:]),
+                    timeout=10.0,
+                )
+                self.assertTrue(ok_wg, f"/watch graph failed: photos={len(self.tg.sent_photos)} msgs={self.tg.sent_messages[before_wg_msgs:]}")
+                self.assertEqual(self.tg.sent_photos[-1]["filename"], "dag-dag-synth-1.png")
+
+                # `topic bind` on a planning topic automatically uploads focused DAG PNG!
+                c_pb, b_pb = post_bridge_ipc(
+                    "127.0.0.1",
+                    self.bot.ipc_port,
+                    self.bot.token_path,
+                    "/watcher/topic",
+                    {"action": "plan_create", "title": "Bind Auto Graph"},
+                )
+                self.assertEqual(c_pb, 200, b_pb)
+                bind_tid = int(b_pb["thread_id"])
+                before_bind_p = len(self.tg.sent_photos)
+                c_b2, b_b2 = post_bridge_ipc(
+                    "127.0.0.1",
+                    self.bot.ipc_port,
+                    self.bot.token_path,
+                    "/watcher/topic",
+                    {"action": "bind", "mission_id": "dag-synth-2", "thread_id": bind_tid},
+                )
+                self.assertEqual(c_b2, 200, b_b2)
+                self.assertTrue(b_b2.get("graph_sent"), b_b2)
+                self.assertEqual(len(self.tg.sent_photos), before_bind_p + 1)
+                self.assertEqual(self.tg.sent_photos[-1]["thread_id"], bind_tid)
+                self.assertEqual(self.tg.sent_photos[-1]["filename"], "dag-dag-synth-2.png")
 
             # Running watcher tick after /watch replay produces Rev 2 living report!
             p_rep = subprocess.run(

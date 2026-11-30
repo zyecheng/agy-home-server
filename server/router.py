@@ -58,6 +58,7 @@ from .transcript import (
 )
 from .watchers.collectors import _safe_http_url, prune_ephemeral_brain_dir
 from .watchers.graph import (
+    extract_mission_subgraph,
     find_active_dependents,
     find_all_dependents,
     format_dag_ascii,
@@ -1036,11 +1037,12 @@ class BridgeRouter:
                 delivery_origin = origin
 
             # Deliver BEFORE advancing watermark so transient delivery failures are not silently lost.
-            # If a Mission Topic was permanently deleted mid-turn (e.g., Alpha ran `topic delete`),
-            # route the closing confirmation cleanly to primary DM instead of failing on the gone topic.
+            # If a Mission Topic or unbound Planning Topic was permanently deleted mid-turn
+            # (e.g., Alpha ran `topic delete` or `topic plan-delete`), route the closing
+            # confirmation cleanly to primary DM instead of failing on the gone topic.
             target_chat_id = binding.chat_id
             target_thread_id = binding.thread_id
-            if binding.mission_id and self.store.get_binding_by_id(binding.id) is None:
+            if binding.thread_id != 0 and self.store.get_binding_by_id(binding.id) is None:
                 primary = self.store.get_primary_dm_binding("telegram")
                 if primary is not None:
                     target_chat_id = primary.chat_id
@@ -1399,8 +1401,11 @@ class BridgeRouter:
         thread_id: int,
         chat_id: str = "",
         title: str = "",
+        send_graph: bool = True,
     ) -> dict[str, Any]:
-        """Bind an unbound Planning Topic in-place to a single user-facing mission and rename it."""
+        """Bind an unbound Planning Topic in-place to a single user-facing mission, rename it,
+        and deterministically upload its focused dependency DAG PNG (0 extra LLM tokens).
+        """
         try:
             mid = validate_mission_id(mission_id)
         except MissionValidationError as exc:
@@ -1456,6 +1461,16 @@ class BridgeRouter:
         self.store.set_kv(f"plan_ctx:{resolved_chat}:{int(thread_id)}", "")
         self.channel_adapter.rename_topic(resolved_chat, int(thread_id), new_topic_name)
 
+        graph_sent = False
+        if send_graph:
+            ok_g, _err_g = self._send_mission_dag_graph(
+                chat_id=resolved_chat,
+                thread_id=int(thread_id),
+                mission_id=mid,
+                quiet_fail=True,
+            )
+            graph_sent = ok_g
+
         return {
             "ok": True,
             "mission_id": mid,
@@ -1463,6 +1478,7 @@ class BridgeRouter:
             "thread_id": int(thread_id),
             "topic_name": new_topic_name,
             "deep_link": build_topic_deep_link(int(resolved_chat), int(thread_id)),
+            "graph_sent": graph_sent,
         }
 
     def _close_planning_topic(
@@ -1501,6 +1517,119 @@ class BridgeRouter:
             "chat_id": resolved_chat,
             "thread_id": int(thread_id),
         }
+
+    def _delete_planning_topic(
+        self,
+        *,
+        thread_id: int,
+        chat_id: str = "",
+    ) -> dict[str, Any]:
+        """Permanently delete an unbound Planning Topic (Telegram deleteForumTopic + DB cleanup)."""
+        if not self.channel_adapter.supports_topics:
+            return {"ok": False, "error": "forum_not_configured"}
+        resolved_chat = (chat_id or "").strip() or str(self.config.watcher_forum_chat_id)
+        if not self.channel_adapter.is_forum_target(resolved_chat, thread_id):
+            return {"ok": False, "error": "invalid_planning_topic_target"}
+
+        binding = self.store.get_active_binding("telegram", resolved_chat, int(thread_id))
+        if binding is not None and binding.mission_id:
+            return {
+                "ok": False,
+                "error": f"topic_bound_to_mission:{binding.mission_id}",
+            }
+
+        topic_name = binding.topic_name if binding is not None else f"thread {int(thread_id)}"
+        deleted_ok = self.channel_adapter.delete_topic(resolved_chat, int(thread_id))
+        self.store.archive_binding_by_endpoint("telegram", resolved_chat, int(thread_id))
+        self.store.set_kv(f"plan_ctx:{resolved_chat}:{int(thread_id)}", "")
+        return {
+            "ok": True,
+            "deleted": True,
+            "telegram_deleted": bool(deleted_ok),
+            "chat_id": resolved_chat,
+            "thread_id": int(thread_id),
+            "topic_name": topic_name,
+        }
+
+    def _send_mission_dag_graph(
+        self,
+        *,
+        chat_id: str,
+        thread_id: int,
+        mission_id: str = "",
+        want_ascii: bool = False,
+        caption: str = "",
+        quiet_fail: bool = False,
+    ) -> tuple[bool, str]:
+        """Deterministically render either a single mission's focused dependency subgraph or the
+        full live DAG as a Graphviz PNG (with optional ASCII mode/fallback) and send via Telegram.
+        """
+        missions_all = list_missions(self.config.watcher_missions_dir)
+        target_missions = missions_all
+        title = "Research & Synthesis DAG"
+        filename = "research-dag.png"
+
+        if mission_id.strip():
+            try:
+                mid = validate_mission_id(mission_id.strip())
+            except MissionValidationError as exc:
+                return False, str(exc)
+            target_missions = extract_mission_subgraph(missions_all, mid)
+            if not target_missions:
+                return False, f"mission_not_found:{mid}"
+            focus_m = next((m for m in target_missions if m.get("id") == mid), None)
+            focus_title = str((focus_m or {}).get("title") or mid)
+            has_scoping = any(str(m.get("status") or "") == "scoping" for m in target_missions)
+            prefix = "Proposed DAG" if has_scoping else "DAG"
+            title = f"{prefix}: {focus_title}"
+            filename = f"dag-{mid}.png"
+            if not caption:
+                caption = f"{title} ({len(target_missions)} node{'s' if len(target_missions) != 1 else ''}) · `/watch graph {mid} ascii` for text"
+        else:
+            if not caption:
+                caption = f"Research & Synthesis DAG ({len(missions_all)} nodes) · `/watches graph ascii` for text"
+
+        if not want_ascii and target_missions:
+            dot_src = render_live_dag_dot(
+                target_missions,
+                state_dir=self.config.watcher_state_dir,
+                ledger_dir=self.config.watcher_ledger_dir,
+                title=title,
+            )
+            png_bytes = render_dot_to_png(dot_src)
+            if png_bytes:
+                try:
+                    self.telegram.send_photo(
+                        chat_id,
+                        filename=filename,
+                        content=png_bytes,
+                        caption=caption[:900],
+                        thread_id=thread_id,
+                    )
+                    return True, ""
+                except Exception as exc:
+                    log.warning("sendPhoto failed for mission DAG graph (%s): %s", mission_id or "all", exc)
+                    if quiet_fail:
+                        return False, str(exc)
+            elif quiet_fail:
+                return False, "graphviz_dot_unavailable"
+
+        if quiet_fail:
+            return False, "no_missions"
+
+        graph_txt = format_dag_ascii(
+            target_missions,
+            state_dir=self.config.watcher_state_dir,
+            ledger_dir=self.config.watcher_ledger_dir,
+        )
+        self.telegram.send_message(
+            chat_id,
+            f"```\n{graph_txt}\n```",
+            thread_id=thread_id,
+            disable_web_page_preview=True,
+            markdown=True,
+        )
+        return True, ""
 
     def _create_mission_topic(
         self,
@@ -2083,7 +2212,7 @@ class BridgeRouter:
                 "/status — host & conversation status\n"
                 "/watches [graph] — list watch missions or show DAG topology\n"
                 "/newwatch <title> — create a dedicated Mission Topic\n"
-                "/watch status|report|replay|pause|resume|run|archive|delete [id] — manage a watch mission\n"
+                "/watch status|graph|report|replay|pause|resume|run|archive|delete [id] — manage a watch mission\n"
                 "/mirror [full|replies_only|muted] — set SSH mirror mode for this thread\n"
                 "/compact — compact this conversation's context\n"
                 "/reset — archive this mapping and start a fresh conversation\n"
@@ -2163,6 +2292,65 @@ class BridgeRouter:
             force_flag = "--force" in extra_args
             keep_upstreams_flag = "--keep-upstreams" in extra_args
             pos_args = [p for p in extra_args if p not in ("--force", "--keep-upstreams")]
+
+            # Allow `/watch delete` inside an unbound `Plan:` topic with zero LLM calls
+            if (
+                sub == "delete"
+                and not pos_args
+                and binding is not None
+                and not binding.mission_id
+                and binding.chat_type == "supergroup"
+                and binding.topic_name.startswith("Plan:")
+            ):
+                res_pd = self._delete_planning_topic(
+                    thread_id=binding.thread_id, chat_id=binding.chat_id
+                )
+                if res_pd.get("ok"):
+                    primary = self.store.get_primary_dm_binding("telegram")
+                    dm_chat_id = primary.chat_id if primary is not None else str(msg.user_id)
+                    dm_thread_id = primary.thread_id if primary is not None else 0
+                    self.telegram.send_message(
+                        dm_chat_id,
+                        f"[Plan Deleted] Permanently deleted planning topic '{res_pd.get('topic_name')}' (thread {binding.thread_id}).",
+                        thread_id=dm_thread_id,
+                        disable_web_page_preview=True,
+                    )
+                    return
+                self.telegram.send_message(
+                    msg.chat_id,
+                    f"Cannot delete planning topic: {res_pd.get('error', 'unknown_error')}",
+                    thread_id=msg.thread_id,
+                )
+                return
+
+            if sub == "graph":
+                want_ascii = False
+                graph_pos = list(pos_args)
+                if graph_pos and graph_pos[-1].lower() == "ascii":
+                    want_ascii = True
+                    graph_pos.pop()
+                target_id = graph_pos[0] if graph_pos else (binding.mission_id if binding else "")
+                if not target_id:
+                    self.telegram.send_message(
+                        msg.chat_id,
+                        "Usage: /watch graph <mission_id> [ascii] (or run inside a Mission Topic; use /watches graph for the full DAG)",
+                        thread_id=msg.thread_id,
+                    )
+                    return
+                ok_g, err_g = self._send_mission_dag_graph(
+                    chat_id=msg.chat_id,
+                    thread_id=msg.thread_id,
+                    mission_id=target_id,
+                    want_ascii=want_ascii,
+                )
+                if not ok_g:
+                    self.telegram.send_message(
+                        msg.chat_id,
+                        f"Cannot render graph for '{target_id}': {err_g}",
+                        thread_id=msg.thread_id,
+                    )
+                return
+
             target_id = pos_args[0] if pos_args else (binding.mission_id if binding else "")
             if not target_id:
                 self.telegram.send_message(
@@ -2283,7 +2471,7 @@ class BridgeRouter:
                 except MissionValidationError as exc:
                     reply = f"Cannot run '{target_id}': {exc}"
             else:
-                reply = "Unknown /watch subcommand. Use: status | report | replay | pause | resume | run | archive | delete | new"
+                reply = "Unknown /watch subcommand. Use: status | graph | report | replay | pause | resume | run | archive | delete | new"
 
             self.telegram.send_message(
                 msg.chat_id, reply, thread_id=msg.thread_id, disable_web_page_preview=True
@@ -2709,6 +2897,7 @@ class BridgeRouter:
                 thread_id=tid,
                 chat_id=str(payload.get("chat_id") or ""),
                 title=str(payload.get("title") or ""),
+                send_graph=not bool(payload.get("no_graph", False)),
             )
         if action == "plan_close":
             try:
@@ -2719,6 +2908,15 @@ class BridgeRouter:
                 thread_id=tid,
                 chat_id=str(payload.get("chat_id") or ""),
                 summary=str(payload.get("summary") or ""),
+            )
+        if action == "plan_delete":
+            try:
+                tid = int(payload.get("thread_id") or 0)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "invalid_thread_id"}
+            return self._delete_planning_topic(
+                thread_id=tid,
+                chat_id=str(payload.get("chat_id") or ""),
             )
         if action == "create":
             return self._create_mission_topic(
@@ -3234,6 +3432,7 @@ class BridgeRouter:
 
         caption = str(payload.get("caption") or "").strip()[:900]
         spec = payload.get("spec")
+        focus_mid = str(payload.get("mission_id") or "").strip()
         if isinstance(spec, dict):
             try:
                 dot_src = render_blueprint_dot(spec)
@@ -3242,6 +3441,28 @@ class BridgeRouter:
             filename = "dag-blueprint.png"
             if not caption:
                 caption = str(spec.get("title") or "Proposed Research DAG Blueprint")[:200]
+        elif focus_mid:
+            try:
+                mid_clean = validate_mission_id(focus_mid)
+            except MissionValidationError as exc:
+                return {"ok": False, "error": str(exc)}
+            missions_all = list_missions(self.config.watcher_missions_dir)
+            sub_missions = extract_mission_subgraph(missions_all, mid_clean)
+            if not sub_missions:
+                return {"ok": False, "error": f"mission_not_found:{mid_clean}"}
+            focus_m = next((m for m in sub_missions if m.get("id") == mid_clean), None)
+            focus_title = str((focus_m or {}).get("title") or mid_clean)
+            has_scoping = any(str(m.get("status") or "") == "scoping" for m in sub_missions)
+            title = f"{'Proposed DAG' if has_scoping else 'DAG'}: {focus_title}"
+            dot_src = render_live_dag_dot(
+                sub_missions,
+                state_dir=self.config.watcher_state_dir,
+                ledger_dir=self.config.watcher_ledger_dir,
+                title=title,
+            )
+            filename = f"dag-{mid_clean}.png"
+            if not caption:
+                caption = f"{title} ({len(sub_missions)} node{'s' if len(sub_missions) != 1 else ''})"
         else:
             missions_all = list_missions(self.config.watcher_missions_dir)
             dot_src = render_live_dag_dot(

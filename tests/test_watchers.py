@@ -3311,6 +3311,139 @@ class HealthAndRunnerLifecycleTests(unittest.TestCase):
         finally:
             tg.close()
 
+    def test_plan_delete_subgraph_extraction_auto_graph_on_bind_and_watch_graph(self) -> None:
+        import shutil
+        from server.watchers.graph import extract_mission_subgraph, render_live_dag_dot
+
+        # 1. Subgraph extraction includes transitive upstreams + downstreams of target, excluding sibling consumers
+        m_shared = validate_mission(
+            {"id": "p-shared", "title": "Shared Feed", "status": "active", "kind": "rss", "config": {"url": "https://example.test/s.xml"}, "notify": {"mode": "ledger_only"}}
+        )
+        m_unrel = validate_mission(
+            {"id": "p-unrelated", "title": "Unrelated", "status": "active", "kind": "rss", "config": {"url": "https://example.test/u.xml"}}
+        )
+        m_s1 = validate_mission(
+            {"id": "s1-target", "title": "Target Synth", "status": "scoping", "kind": "synthesis", "config": {"sources": ["p-shared"]}}
+        )
+        m_s2 = validate_mission(
+            {"id": "s2-sibling", "title": "Sibling Synth", "status": "active", "kind": "synthesis", "config": {"sources": ["p-shared"]}}
+        )
+        m_s3 = validate_mission(
+            {"id": "s3-down", "title": "Downstream Synth", "status": "active", "kind": "synthesis", "config": {"sources": ["s1-target"]}}
+        )
+        sub = extract_mission_subgraph([m_shared, m_unrel, m_s1, m_s2, m_s3], "s1-target")
+        self.assertEqual([m["id"] for m in sub], ["p-shared", "s1-target", "s3-down"])
+
+        # 2. Scoping draft nodes render with amber DRAFT styling (not red DEGRADED/stale!)
+        with tempfile.TemporaryDirectory() as td_dot:
+            r_dot = Path(td_dot)
+            s_dir = r_dot / "state"
+            l_dir = r_dot / "ledger"
+            s_dir.mkdir()
+            l_dir.mkdir()
+            m_draft_p = validate_mission(
+                {"id": "p-draft", "title": "Draft Feed", "status": "scoping", "kind": "rss", "config": {"url": "https://example.test/d.xml"}, "notify": {"mode": "ledger_only"}}
+            )
+            m_draft_s = validate_mission(
+                {"id": "s-draft", "title": "Draft Synth", "status": "scoping", "kind": "synthesis", "config": {"sources": ["p-draft"]}}
+            )
+            dot_draft = render_live_dag_dot([m_draft_p, m_draft_s], state_dir=s_dir, ledger_dir=l_dir, title="Proposed DAG: Draft")
+            self.assertIn("DRAFT · ledger_only", dot_draft)
+            self.assertIn("SYNTHESIS · DRAFT (SCOPING)", dot_draft)
+            self.assertIn('label=" draft"', dot_draft)
+            self.assertNotIn("stale!", dot_draft)
+
+        # 3. End-to-end router IPC for plan_delete (unbound & already-closed), bind auto-graph (+ no_graph), and /watch graph
+        tg = MockTelegramServer()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                cfg = self._make_config(
+                    root,
+                    token=tg.expected_token,
+                    api_base_url=tg.base_url,
+                    allowed_chat_ids=frozenset({111}),
+                    watcher_forum_chat_id=-100888,
+                    ipc_port=0,
+                )
+                ipc_tok = ensure_ipc_token(cfg.ipc_token_path)
+                w_tok = ensure_ipc_token(cfg.watcher_token_path)
+                store = BridgeStore(cfg.db_path)
+                store.get_or_create_binding("telegram", "111", 0, "private", str(cfg.alpha_workspace))
+                router = BridgeRouter(
+                    cfg,
+                    store,
+                    AgyRunner(cfg),
+                    TelegramClient(tg.expected_token, api_base_url=tg.base_url),
+                )
+                srv = start_ipc_server(cfg, router, ipc_tok, watcher_token=w_tok)
+                port = srv.server_address[1]
+                try:
+                    # Create an unbound planning topic & permanently delete it via plan_delete
+                    c_pc, b_pc = post_bridge_ipc(
+                        "127.0.0.1", port, cfg.ipc_token_path, "/watcher/topic",
+                        {"action": "plan_create", "title": "Cancel Me"},
+                    )
+                    self.assertEqual(c_pc, 200, b_pc)
+                    tid_cancel = int(b_pc["thread_id"])
+                    c_pd, b_pd = post_bridge_ipc(
+                        "127.0.0.1", port, cfg.ipc_token_path, "/watcher/topic",
+                        {"action": "plan_delete", "thread_id": tid_cancel},
+                    )
+                    self.assertEqual(c_pd, 200, b_pd)
+                    self.assertTrue(b_pd["deleted"])
+                    self.assertTrue(any(d["message_thread_id"] == tid_cancel for d in tg.deleted_topics))
+                    self.assertIsNone(store.get_active_binding("telegram", "-100888", tid_cancel))
+                    self.assertEqual(store.get_kv(f"plan_ctx:-100888:{tid_cancel}", ""), "")
+
+                    # Create a 2nd planning topic, write active producer + synthesis, and bind (auto-sends PNG when dot exists!)
+                    c_pc2, b_pc2 = post_bridge_ipc(
+                        "127.0.0.1", port, cfg.ipc_token_path, "/watcher/topic",
+                        {"action": "plan_create", "title": "Auto Graph Bind"},
+                    )
+                    self.assertEqual(c_pc2, 200, b_pc2)
+                    tid_bind = int(b_pc2["thread_id"])
+                    mdir = cfg.watcher_missions_dir
+                    atomic_write_json(mission_path(mdir, "ag-prod"), mdir, validate_mission({"id": "ag-prod", "title": "AG Prod", "status": "active", "kind": "rss", "config": {"url": "https://example.test/ag.xml"}, "notify": {"mode": "ledger_only"}}))
+                    atomic_write_json(mission_path(mdir, "ag-synth"), mdir, validate_mission({"id": "ag-synth", "title": "AG Synth", "status": "active", "kind": "synthesis", "config": {"sources": ["ag-prod"]}}))
+
+                    before_bind_photos = len(tg.sent_photos)
+                    c_b, b_b = post_bridge_ipc(
+                        "127.0.0.1", port, cfg.ipc_token_path, "/watcher/topic",
+                        {"action": "bind", "mission_id": "ag-synth", "thread_id": tid_bind},
+                    )
+                    self.assertEqual(c_b, 200, b_b)
+                    has_dot = bool(shutil.which("dot"))
+                    if has_dot:
+                        self.assertTrue(b_b.get("graph_sent"), b_b)
+                        self.assertEqual(len(tg.sent_photos), before_bind_photos + 1)
+                        self.assertEqual(tg.sent_photos[-1]["thread_id"], tid_bind)
+                        self.assertEqual(tg.sent_photos[-1]["filename"], "dag-ag-synth.png")
+
+                    # plan_delete MUST refuse already-bound mission topic!
+                    c_pd_ref, b_pd_ref = post_bridge_ipc(
+                        "127.0.0.1", port, cfg.ipc_token_path, "/watcher/topic",
+                        {"action": "plan_delete", "thread_id": tid_bind},
+                    )
+                    self.assertFalse(b_pd_ref["ok"])
+                    self.assertIn("topic_bound_to_mission:ag-synth", b_pd_ref["error"])
+
+                    # bind with no_graph=True skips auto-sending photo
+                    before_ng_photos = len(tg.sent_photos)
+                    c_b_ng, b_b_ng = post_bridge_ipc(
+                        "127.0.0.1", port, cfg.ipc_token_path, "/watcher/topic",
+                        {"action": "bind", "mission_id": "ag-synth", "thread_id": tid_bind, "no_graph": True},
+                    )
+                    self.assertEqual(c_b_ng, 200, b_b_ng)
+                    self.assertFalse(b_b_ng.get("graph_sent"))
+                    self.assertEqual(len(tg.sent_photos), before_ng_photos)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    store.close()
+        finally:
+            tg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

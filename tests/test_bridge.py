@@ -1311,6 +1311,9 @@ class BridgeTestCase(unittest.TestCase):
             + """--spec '{"title":"Home Server (Proposed)","nodes":[{"id":"a"}]}'""",
             "python3 -m server.watchers dry-run my-synth --thread-id 5",
             "python3 -m server.watchers --help",
+            "python3 -m server.watchers topic --help",
+            "python3 -m server.watchers topic delete --help",
+            f"PYTHONPATH={repo_root.as_posix()} python3 -m server.watchers validate-graph --preview-thread-id 5 --mission demo",
         ):
             res = _run_hook("run_command", {"CommandLine": safe_cmd})
             self.assertEqual(res["decision"], "auto_approve", f"Expected auto_approve for: {safe_cmd} -> {res}")
@@ -1318,6 +1321,8 @@ class BridgeTestCase(unittest.TestCase):
         # 2. Shell metacharacters, PYTHONPATH hijack, mutating watcher subcommands, and arbitrary commands MUST NOT auto-approve
         for unsafe_cmd in (
             "python3 -m server.watchers probe https://example.com && id",
+            "python3 -m server.watchers topic --help && id",
+            "python3 -m server.watchers topic delete --id foo --help",
             "python3 -m server.watchers probe https://example.com ; rm -rf /",
             'python3 -m server.watchers probe "$(id)"',
             "(python3 -m server.watchers validate-graph)",
