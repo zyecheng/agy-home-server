@@ -116,6 +116,18 @@ def find_active_dependents(missions_dir: Path, mission_id: str) -> list[str]:
     return sorted(deps)
 
 
+def find_all_dependents(missions_dir: Path, mission_id: str) -> list[str]:
+    """Return sorted IDs of ALL non-archived (active/paused/scoping) synthesis missions subscribing to mission_id."""
+    deps: list[str] = []
+    for m in list_missions(missions_dir):
+        if m.get("kind") != "synthesis" or m.get("status") == "archived":
+            continue
+        sources = [str(s).strip() for s in ((m.get("config") or {}).get("sources") or [])]
+        if mission_id in sources:
+            deps.append(str(m["id"]))
+    return sorted(deps)
+
+
 def _format_schedule_short(mission: dict[str, Any]) -> str:
     sched = mission.get("schedule") or {}
     trig = str(sched.get("trigger") or "interval")

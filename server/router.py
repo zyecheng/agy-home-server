@@ -57,6 +57,7 @@ from .transcript import (
 from .watchers.collectors import _safe_http_url, prune_ephemeral_brain_dir
 from .watchers.graph import (
     find_active_dependents,
+    find_all_dependents,
     format_dag_ascii,
     render_blueprint_dot,
     render_dot_to_png,
@@ -1514,25 +1515,29 @@ class BridgeRouter:
         except OSError as exc:
             log.warning("Could not unlink %s: %s", path.name, exc)
 
-    def _delete_mission(
+    def _delete_single_mission(
         self, mission_id: str, *, force: bool = False
-    ) -> tuple[bool, str, tuple[str, int] | None]:
-        """Permanently delete mission spec, runtime state, ledger, reports, trigger, SQLite binding, and Forum Topic."""
+    ) -> tuple[bool, str, tuple[str, int] | None, list[str]]:
+        """Permanently delete one mission spec, runtime state, ledger, reports, trigger, SQLite binding, and Forum Topic.
+
+        Returns `(ok, message, deleted_topic, upstream_sources)`.
+        """
         try:
             mid = validate_mission_id(mission_id)
         except MissionValidationError as exc:
-            return False, str(exc), None
+            return False, str(exc), None, []
 
         deleted_topic: tuple[str, int] | None = None
         title = mid
+        upstream_sources: list[str] = []
 
         with self._get_mission_lock(mid):
             try:
                 mission = load_mission(self.config.watcher_missions_dir, mid)
             except MissionValidationError as exc:
-                return False, str(exc), None
+                return False, str(exc), None, []
             if mission is None:
-                return False, f"Mission '{mid}' not found.", None
+                return False, f"Mission '{mid}' not found.", None, []
 
             if not force:
                 deps = find_active_dependents(self.config.watcher_missions_dir, mid)
@@ -1542,17 +1547,24 @@ class BridgeRouter:
                         f"Cannot delete '{mid}': active/paused downstream synthesis mission(s) subscribe to it "
                         f"({', '.join(deps)}). Remove '{mid}' from their sources first or run `/watch delete --force {mid}`.",
                         None,
+                        [],
                     )
 
             title = str(mission.get("title") or mid)
             target = (mission.get("notify") or {}).get("target")
+            if mission.get("kind") == "synthesis":
+                upstream_sources = [
+                    str(s).strip()
+                    for s in ((mission.get("config") or {}).get("sources") or [])
+                    if str(s).strip()
+                ]
 
             # Refuse hard-delete while agy-watcher.service actively holds state/<id>.lock
             lpath = state_lock_path(self.config.watcher_state_dir, mid)
             lock_fd: int | None = None
             if fcntl is not None:
                 if self.config.watcher_state_dir.is_symlink() or lpath.is_symlink():
-                    return False, f"Refusing unsafe state lock path for '{mid}'.", None
+                    return False, f"Refusing unsafe state lock path for '{mid}'.", None, []
                 if self.config.watcher_state_dir.exists():
                     try:
                         lock_fd = os.open(
@@ -1568,6 +1580,7 @@ class BridgeRouter:
                             False,
                             f"Mission '{mid}' is currently running; please try deleting again in a moment.",
                             None,
+                            [],
                         )
                     except OSError as exc:
                         if lock_fd is not None:
@@ -1578,6 +1591,7 @@ class BridgeRouter:
                                 False,
                                 f"Could not lock mission '{mid}' for deletion: {exc}",
                                 None,
+                                [],
                             )
 
             try:
@@ -1650,7 +1664,78 @@ class BridgeRouter:
             True,
             f"Permanently deleted mission '{title}' (`{mid}`) and removed its state/topic.",
             deleted_topic,
+            upstream_sources,
         )
+
+    def _delete_mission_with_gc(
+        self,
+        mission_id: str,
+        *,
+        force: bool = False,
+        keep_upstreams: bool = False,
+    ) -> tuple[bool, str, tuple[str, int] | None, list[str], list[str]]:
+        """Delete a mission and deterministically GC any now-unreferenced hidden (`ledger_only`) upstreams."""
+        ok, msg, deleted_topic, initial_sources = self._delete_single_mission(
+            mission_id, force=force
+        )
+        if not ok or keep_upstreams or not initial_sources:
+            return ok, msg, deleted_topic, [], []
+
+        pruned: list[str] = []
+        skipped: list[str] = []
+        queue: list[str] = list(initial_sources)
+        visited: set[str] = {str(mission_id).strip()}
+
+        while queue:
+            uid = queue.pop(0).strip()
+            if not uid or uid in visited:
+                continue
+            visited.add(uid)
+            try:
+                um = load_mission(self.config.watcher_missions_dir, uid)
+            except MissionValidationError:
+                continue
+            if um is None:
+                continue
+
+            # Strictly GC ONLY hidden/headless nodes (no UI channel attached) with 0 remaining dependents
+            u_notify = um.get("notify") or {}
+            u_mode = str(u_notify.get("mode") or "telegram").strip().lower()
+            u_target = u_notify.get("target")
+            if u_mode != "ledger_only" or u_target is not None:
+                continue
+            if self.store.get_active_binding_for_mission(uid) is not None:
+                continue
+            if find_all_dependents(self.config.watcher_missions_dir, uid):
+                continue
+
+            u_ok, _u_msg, _u_dt, u_sources = self._delete_single_mission(uid, force=False)
+            if u_ok:
+                pruned.append(uid)
+                for parent_src in u_sources:
+                    if parent_src not in visited:
+                        queue.append(parent_src)
+            else:
+                skipped.append(uid)
+
+        if pruned:
+            msg += f" Also removed unreferenced hidden upstream(s): {', '.join(pruned)}."
+        if skipped:
+            msg += f" Skipped busy hidden upstream(s): {', '.join(skipped)}."
+        return ok, msg, deleted_topic, pruned, skipped
+
+    def _delete_mission(
+        self,
+        mission_id: str,
+        *,
+        force: bool = False,
+        keep_upstreams: bool = False,
+    ) -> tuple[bool, str, tuple[str, int] | None]:
+        """Permanently delete a mission (and orphan hidden upstreams unless keep_upstreams=True)."""
+        ok, msg, deleted_topic, _pruned, _skipped = self._delete_mission_with_gc(
+            mission_id, force=force, keep_upstreams=keep_upstreams
+        )
+        return ok, msg, deleted_topic
 
     def _format_mission_list(self) -> str:
         missions = list_missions(self.config.watcher_missions_dir)
@@ -1892,7 +1977,8 @@ class BridgeRouter:
             binding = self.store.get_active_binding(msg.channel, msg.chat_id, msg.thread_id)
             extra_args = [p.strip() for p in parts[2:] if p.strip()]
             force_flag = "--force" in extra_args
-            pos_args = [p for p in extra_args if p != "--force"]
+            keep_upstreams_flag = "--keep-upstreams" in extra_args
+            pos_args = [p for p in extra_args if p not in ("--force", "--keep-upstreams")]
             target_id = pos_args[0] if pos_args else (binding.mission_id if binding else "")
             if not target_id:
                 self.telegram.send_message(
@@ -1979,7 +2065,9 @@ class BridgeRouter:
                     target_id, "archived", close_topic=True
                 )
             elif sub == "delete":
-                ok_del, reply, deleted_topic = self._delete_mission(target_id, force=force_flag)
+                ok_del, reply, deleted_topic = self._delete_mission(
+                    target_id, force=force_flag, keep_upstreams=keep_upstreams_flag
+                )
                 if (
                     ok_del
                     and deleted_topic is not None
@@ -2467,8 +2555,19 @@ class BridgeRouter:
             return {"ok": ok, "message": msg} if ok else {"ok": False, "error": msg}
         if action == "delete":
             mid = str(payload.get("mission_id") or "")
-            ok, msg, _deleted_topic = self._delete_mission(mid, force=bool(payload.get("force", False)))
-            return {"ok": ok, "message": msg} if ok else {"ok": False, "error": msg}
+            ok, msg, _deleted_topic, pruned_orphans, skipped_orphans = self._delete_mission_with_gc(
+                mid,
+                force=bool(payload.get("force", False)),
+                keep_upstreams=bool(payload.get("keep_upstreams", False)),
+            )
+            if ok:
+                return {
+                    "ok": True,
+                    "message": msg,
+                    "pruned_orphans": pruned_orphans,
+                    "skipped_orphans": skipped_orphans,
+                }
+            return {"ok": False, "error": msg}
         return {"ok": False, "error": f"unknown_action:{action}"}
 
     def _resolve_mission_delivery_target(

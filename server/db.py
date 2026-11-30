@@ -311,6 +311,14 @@ class BridgeStore:
                 (now, binding_id),
             )
 
+    def get_active_binding_for_mission(self, mission_id: str) -> Binding | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM bindings WHERE mission_id = ? AND active = 1 ORDER BY id DESC LIMIT 1",
+                (mission_id,),
+            ).fetchone()
+            return self._row_to_binding(row) if row else None
+
     def archive_bindings_for_mission(self, mission_id: str) -> int:
         now = time.time()
         with self._lock, self._conn:

@@ -1854,10 +1854,36 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
                 timeout=10.0,
             )
             self.assertTrue(ok_del, f"In-topic /watch delete did not route confirmation to DM: {self.tg.sent_messages[before_del:]}")
+            del_sec_dm = next(
+                m["text"]
+                for m in self.tg.sent_messages[before_del:]
+                if m["chat_id"] == 111 and m["thread_id"] == 0 and "[Watch Deleted]" in m["text"] and mid_sec in m["text"]
+            )
             self.assertFalse(mission_path(missions_dir, mid_sec).exists())
             self.assertFalse(report_path(reports_dir, mid_sec).exists())
             self.assertFalse(hdir_sec.exists())
             self.assertTrue(any(d["message_thread_id"] == tid_sec for d in self.tg.deleted_topics))
+            # Deterministic reference-counted orphan-GC:
+            # - broken-feed ONLY fed mid_sec and is ledger_only -> MUST be auto-GC'd!
+            # - shared-feed still feeds mid_ops -> MUST survive!
+            self.assertIn("broken-feed", del_sec_dm)
+            self.assertFalse(mission_path(missions_dir, "broken-feed").exists())
+            self.assertTrue(mission_path(missions_dir, "shared-feed").exists())
+
+            # Deleting mid_ops drops refcount of shared-feed and extra-feed to 0 -> both auto-GC'd!
+            before_del_ops = len(self.tg.sent_messages)
+            self.tg.push_message(chat_id=forum_chat_id, chat_type="supergroup", thread_id=tid_ops, text="/watch delete")
+            ok_del_ops = self.tg.wait_for(
+                lambda: any(
+                    m["chat_id"] == 111 and m["thread_id"] == 0 and "[Watch Deleted]" in m["text"] and mid_ops in m["text"]
+                    for m in self.tg.sent_messages[before_del_ops:]
+                ),
+                timeout=10.0,
+            )
+            self.assertTrue(ok_del_ops, f"In-topic /watch delete for mid_ops failed: {self.tg.sent_messages[before_del_ops:]}")
+            self.assertFalse(mission_path(missions_dir, mid_ops).exists())
+            self.assertFalse(mission_path(missions_dir, "shared-feed").exists())
+            self.assertFalse(mission_path(missions_dir, "extra-feed").exists())
 
             rc = self.bot.stop(timeout=15.0)
             self.assertEqual(rc, 0)
@@ -2128,7 +2154,7 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
             self.assertIn("HAS_QUOTED_REPLY", u3_reply)
             self.assertIn("QUOTED_CONTENT_SEEN", u3_reply)
 
-            # 4. `/watch delete` cleans up <id>.notes.md cleanly
+            # 4. `/watch delete` cleans up <id>.notes.md AND auto-GCs sole hidden producer tech-blog
             before_del = len(self.tg.sent_messages)
             self.tg.push_message(chat_id=forum_chat_id, chat_type="supergroup", thread_id=tid, text="/watch delete")
             ok_del = self.tg.wait_for(
@@ -2140,6 +2166,7 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
             )
             self.assertTrue(ok_del)
             self.assertFalse(nfile.exists())
+            self.assertFalse(mission_path(missions_dir, "tech-blog").exists())
 
             rc = self.bot.stop(timeout=15.0)
             self.assertEqual(rc, 0)

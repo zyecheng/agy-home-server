@@ -51,6 +51,8 @@ def _cmd_topic(args: argparse.Namespace) -> int:
         payload["mission_id"] = args.id
         if getattr(args, "force", False):
             payload["force"] = True
+        if getattr(args, "keep_upstreams", False):
+            payload["keep_upstreams"] = True
 
     code, body = post_bridge_ipc(
         url_host,
@@ -117,6 +119,11 @@ def main(argv: list[str] | None = None) -> int:
         "--force",
         action="store_true",
         help="Delete even if downstream synthesis missions subscribe to this mission",
+    )
+    d_p.add_argument(
+        "--keep-upstreams",
+        action="store_true",
+        help="Do not auto-delete unreferenced hidden (ledger_only) upstream producers",
     )
 
     run_p = sub.add_parser("run", help="Execute watcher runner tick")

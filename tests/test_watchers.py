@@ -3095,6 +3095,222 @@ class HealthAndRunnerLifecycleTests(unittest.TestCase):
                 self.assertTrue(png_bp.startswith(b"\x89PNG\r\n\x1a\n"))
                 self.assertTrue(png_live.startswith(b"\x89PNG\r\n\x1a\n"))
 
+    def test_delete_mission_deterministic_orphan_gc_and_keep_upstreams(self) -> None:
+        from server.watchers.ledger import append_ledger_items, ledger_path
+
+        tg = MockTelegramServer()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                cfg = self._make_config(
+                    root,
+                    token=tg.expected_token,
+                    api_base_url=tg.base_url,
+                    allowed_chat_ids=frozenset({111}),
+                    watcher_forum_chat_id=-100888,
+                    ipc_port=0,
+                )
+                ipc_tok = ensure_ipc_token(cfg.ipc_token_path)
+                w_tok = ensure_ipc_token(cfg.watcher_token_path)
+
+                store = BridgeStore(cfg.db_path)
+                store.get_or_create_binding("telegram", "111", 0, "private", str(cfg.alpha_workspace))
+                router = BridgeRouter(
+                    cfg,
+                    store,
+                    AgyRunner(cfg),
+                    TelegramClient(tg.expected_token, api_base_url=tg.base_url),
+                )
+                srv = start_ipc_server(cfg, router, ipc_tok, watcher_token=w_tok)
+                port = srv.server_address[1]
+                try:
+                    mdir = cfg.watcher_missions_dir
+                    sdir = cfg.watcher_state_dir
+                    ldir = cfg.watcher_ledger_dir
+
+                    # 1. Hidden 2-hop chain exclusively feeding synth-a:
+                    #    hidden-root (rss, ledger_only) -> hidden-mid (synthesis, ledger_only) -> synth-a
+                    atomic_write_json(
+                        mission_path(mdir, "hidden-root"),
+                        mdir,
+                        validate_mission(
+                            {
+                                "id": "hidden-root",
+                                "title": "Hidden Root",
+                                "status": "active",
+                                "kind": "rss",
+                                "config": {"url": "https://example.test/root.xml"},
+                                "notify": {"mode": "ledger_only"},
+                            }
+                        ),
+                    )
+                    append_ledger_items(ldir, "hidden-root", [{"id": "r1", "title": "R1", "url": "https://example.test/r1"}])
+                    atomic_write_json(state_path(sdir, "hidden-root"), sdir, {"last_run_at": 1.0})
+
+                    atomic_write_json(
+                        mission_path(mdir, "hidden-mid"),
+                        mdir,
+                        validate_mission(
+                            {
+                                "id": "hidden-mid",
+                                "title": "Hidden Mid",
+                                "status": "active",
+                                "kind": "synthesis",
+                                "config": {"sources": ["hidden-root"]},
+                                "notify": {"mode": "ledger_only"},
+                            }
+                        ),
+                    )
+                    append_ledger_items(ldir, "hidden-mid", [{"id": "m1", "title": "M1", "url": "https://example.test/m1"}])
+
+                    # 2. Shared hidden upstream feeding synth-a, synth-b, and a scoping mission synth-scoping
+                    atomic_write_json(
+                        mission_path(mdir, "hidden-shared"),
+                        mdir,
+                        validate_mission(
+                            {
+                                "id": "hidden-shared",
+                                "title": "Hidden Shared",
+                                "status": "active",
+                                "kind": "rss",
+                                "config": {"url": "https://example.test/shared.xml"},
+                                "notify": {"mode": "ledger_only"},
+                            }
+                        ),
+                    )
+                    # 3. Exclusive hidden upstream for synth-b (to test --keep-upstreams)
+                    atomic_write_json(
+                        mission_path(mdir, "hidden-keep-test"),
+                        mdir,
+                        validate_mission(
+                            {
+                                "id": "hidden-keep-test",
+                                "title": "Hidden Keep Test",
+                                "status": "active",
+                                "kind": "rss",
+                                "config": {"url": "https://example.test/keep.xml"},
+                                "notify": {"mode": "ledger_only"},
+                            }
+                        ),
+                    )
+
+                    # 4. User-facing telegram producer feeding synth-a (MUST NEVER be auto-GC'd)
+                    c_u, b_u = post_bridge_ipc(
+                        "127.0.0.1",
+                        port,
+                        cfg.ipc_token_path,
+                        "/watcher/topic",
+                        {"action": "create", "title": "User Feed", "mission_id": "user-feed"},
+                    )
+                    self.assertEqual(c_u, 200, b_u)
+                    uf_m = load_mission(mdir, "user-feed")
+                    assert uf_m is not None
+                    uf_m["status"] = "active"
+                    uf_m["kind"] = "rss"
+                    uf_m["config"] = {"url": "https://example.test/user.xml"}
+                    atomic_write_json(mission_path(mdir, "user-feed"), mdir, validate_mission(uf_m))
+
+                    # 5. Create synth-a, synth-b, and synth-scoping
+                    c_a, b_a = post_bridge_ipc(
+                        "127.0.0.1",
+                        port,
+                        cfg.ipc_token_path,
+                        "/watcher/topic",
+                        {"action": "create", "title": "Synth A", "mission_id": "synth-a"},
+                    )
+                    self.assertEqual(c_a, 200, b_a)
+                    ma = load_mission(mdir, "synth-a")
+                    assert ma is not None
+                    ma["status"] = "active"
+                    ma["kind"] = "synthesis"
+                    ma["config"] = {"sources": ["hidden-mid", "hidden-shared", "user-feed"]}
+                    atomic_write_json(mission_path(mdir, "synth-a"), mdir, validate_mission(ma))
+
+                    c_b, b_b = post_bridge_ipc(
+                        "127.0.0.1",
+                        port,
+                        cfg.ipc_token_path,
+                        "/watcher/topic",
+                        {"action": "create", "title": "Synth B", "mission_id": "synth-b"},
+                    )
+                    self.assertEqual(c_b, 200, b_b)
+                    mb = load_mission(mdir, "synth-b")
+                    assert mb is not None
+                    mb["status"] = "active"
+                    mb["kind"] = "synthesis"
+                    mb["config"] = {"sources": ["hidden-shared", "hidden-keep-test"]}
+                    atomic_write_json(mission_path(mdir, "synth-b"), mdir, validate_mission(mb))
+
+                    atomic_write_json(
+                        mission_path(mdir, "synth-scoping"),
+                        mdir,
+                        validate_mission(
+                            {
+                                "id": "synth-scoping",
+                                "title": "Synth Scoping",
+                                "status": "scoping",
+                                "kind": "synthesis",
+                                "config": {"sources": ["hidden-shared"]},
+                                "notify": {"mode": "telegram", "target": {"chat_id": -100888, "thread_id": 9999}},
+                            }
+                        ),
+                    )
+
+                    # Delete synth-a via IPC: MUST cascade-GC hidden-mid AND hidden-root,
+                    # MUST preserve hidden-shared (referenced by synth-b & synth-scoping) and user-feed (telegram UI)!
+                    c_da, b_da = post_bridge_ipc(
+                        "127.0.0.1",
+                        port,
+                        cfg.ipc_token_path,
+                        "/watcher/topic",
+                        {"action": "delete", "mission_id": "synth-a"},
+                    )
+                    self.assertEqual(c_da, 200, b_da)
+                    self.assertEqual(b_da["pruned_orphans"], ["hidden-mid", "hidden-root"])
+                    self.assertEqual(b_da["skipped_orphans"], [])
+                    self.assertFalse(mission_path(mdir, "synth-a").exists())
+                    self.assertFalse(mission_path(mdir, "hidden-mid").exists())
+                    self.assertFalse(mission_path(mdir, "hidden-root").exists())
+                    self.assertFalse(ledger_path(ldir, "hidden-root").exists())
+                    self.assertFalse(state_path(sdir, "hidden-root").exists())
+                    self.assertTrue(mission_path(mdir, "hidden-shared").exists())
+                    self.assertTrue(mission_path(mdir, "user-feed").exists())
+
+                    # Delete synth-b with keep_upstreams=True: MUST preserve BOTH hidden-keep-test AND hidden-shared!
+                    c_db, b_db = post_bridge_ipc(
+                        "127.0.0.1",
+                        port,
+                        cfg.ipc_token_path,
+                        "/watcher/topic",
+                        {"action": "delete", "mission_id": "synth-b", "keep_upstreams": True},
+                    )
+                    self.assertEqual(c_db, 200, b_db)
+                    self.assertEqual(b_db["pruned_orphans"], [])
+                    self.assertFalse(mission_path(mdir, "synth-b").exists())
+                    self.assertTrue(mission_path(mdir, "hidden-keep-test").exists())
+                    self.assertTrue(mission_path(mdir, "hidden-shared").exists())
+
+                    # Delete synth-scoping (default keep_upstreams=False): refcount of hidden-shared drops to 0 -> auto-GC!
+                    c_ds, b_ds = post_bridge_ipc(
+                        "127.0.0.1",
+                        port,
+                        cfg.ipc_token_path,
+                        "/watcher/topic",
+                        {"action": "delete", "mission_id": "synth-scoping"},
+                    )
+                    self.assertEqual(c_ds, 200, b_ds)
+                    self.assertEqual(b_ds["pruned_orphans"], ["hidden-shared"])
+                    self.assertFalse(mission_path(mdir, "hidden-shared").exists())
+                    # User-facing producer & explicitly kept upstream remain untouched
+                    self.assertTrue(mission_path(mdir, "user-feed").exists())
+                    self.assertTrue(mission_path(mdir, "hidden-keep-test").exists())
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    store.close()
+        finally:
+            tg.close()
+
 
 if __name__ == "__main__":
     unittest.main()
