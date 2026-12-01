@@ -7,8 +7,10 @@ description: Scope and launch new long-term watch missions, silent ledger_only p
 
 # Plan Research & Synthesis DAG Skill
 
-**Authoritative paths & CaMeL rules:**
-- Mission specs live at `watchers/missions/<id>.json` (under `~/alpha-assistant/`). Check `[existing_missions: ...]` in Turn 1 first and use `read_file`/`list_dir` (never shell `ls`) to inspect specific mission specs; do **NOT** scan `/home/agy/agy-server/`.
+**Authoritative 2-file SSoT paths & CaMeL rules:**
+- **Parameters SSoT:** `watchers/missions/<id>.json` (under `~/alpha-assistant/`) holds structured runtime parameters (`status`, `kind`, `schedule`, `config`, `notify`, `lifecycle`).
+- **Charter / Rules SSoT:** For every `synthesis`, `web_scout`, or user-facing `telegram` mission, ALSO write a clean human-readable `watchers/missions/<id>.md` using canonical English `##` headings (`## Goal`, `## Relevance Criteria`, optional `## Exclusions`, `## Environment & Constraints`, `## Decision Lens & Output` [include explicit output language!], and `## Ledger Output` when `emit_to_ledger: true`) with body prose in the user's language. Silent Tier-A `ledger_only` producers (`rss`/`github_releases`/`http_diff`) stay JSON-only (no `.md` needed).
+- Check `[existing_missions: ...]` in Turn 1 first and use `read_file`/`list_dir` (never shell `ls`) to inspect specific mission specs; do **NOT** scan `/home/agy/agy-server/`.
 - **CaMeL hygiene:** NEVER run `curl`, `wget`, or raw HTTP fetches against external sites, and NEVER read `watchers/ledger/` or `watchers/state/*.pending.json`. Always probe candidate URLs with `PYTHONPATH=/home/agy/agy-server python3 -m server.watchers probe "<url>"`.
 - **Keep scoping fast & low-friction:** Do not run `--help` or raw `dot` commands manually — use the exact `probe`, `graph-preview`, `dry-run`, and `validate-graph` commands below (they are pre-approved single commands).
 

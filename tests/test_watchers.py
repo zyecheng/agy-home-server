@@ -3445,6 +3445,178 @@ class HealthAndRunnerLifecycleTests(unittest.TestCase):
         finally:
             tg.close()
 
+    def test_mission_charter_md_ssot_bilingual_validation_prompts_and_delete(self) -> None:
+        from server.watchers.schema import (
+            MAX_MISSION_CHARTER_CHARS,
+            atomic_write_text,
+            load_mission_charter,
+            mission_charter_path,
+            parse_mission_charter,
+            resolve_effective_mission_rules,
+            validate_mission_charter,
+        )
+
+        # 1. Canonical English headings with Chinese prose + fenced code block ignored
+        en_md = (
+            "# AI Agent 工具与家庭服务器周报\n\n"
+            "## Goal\n每周评估上游动态并维护长期调研报告。\n\n"
+            "## Environment & Constraints\n- Ubuntu 24.04 Mini PC, 无 Docker\n"
+            "```markdown\n## Goal\nFAKE_HEADING_INSIDE_FENCE\n```\n\n"
+            "## Relevance Criteria\n- 重大版本发布与安全修复\n\n"
+            "## Exclusions\n- 忽略无行为变化的小补丁\n\n"
+            "## Decision Lens & Output\n- 输出语言：中文，结论先行\n\n"
+            "## Ledger Output\n- 仅输出 1 条高密度周报摘要\n"
+        )
+        p_en = parse_mission_charter(en_md)
+        self.assertEqual(p_en["title"], "AI Agent 工具与家庭服务器周报")
+        self.assertIn("每周评估上游动态", p_en["sections"]["goal"])
+        self.assertNotIn("FAKE_HEADING_INSIDE_FENCE", p_en["sections"]["goal"])
+        self.assertIn("FAKE_HEADING_INSIDE_FENCE", p_en["sections"]["environment"])
+        self.assertIn("重大版本发布", p_en["sections"]["relevance_criteria"])
+        self.assertIn("小补丁", p_en["sections"]["exclusions"])
+        self.assertIn("输出语言：中文", p_en["sections"]["decision_lens"])
+        self.assertIn("高密度周报摘要", p_en["sections"]["ledger_output"])
+
+        # 2. Chinese heading aliases parse cleanly to the exact same canonical keys!
+        zh_md = (
+            "# 中文标题任务\n\n"
+            "## 目标\n跟踪内核更新。\n\n"
+            "## 相关性标准\n只关注 LTS 与安全补丁。\n\n"
+            "## 排除项\n忽略测试版。\n\n"
+            "## 环境与约束\nUbuntu 24.04\n\n"
+            "## 决策视角与输出\n中文简报\n\n"
+            "## 账本输出\n输出精简摘要\n"
+        )
+        p_zh = parse_mission_charter(zh_md)
+        self.assertEqual(p_zh["sections"]["goal"], "跟踪内核更新。")
+        self.assertEqual(p_zh["sections"]["relevance_criteria"], "只关注 LTS 与安全补丁。")
+        self.assertEqual(p_zh["sections"]["exclusions"], "忽略测试版。")
+        self.assertEqual(p_zh["sections"]["environment"], "Ubuntu 24.04")
+        self.assertEqual(p_zh["sections"]["decision_lens"], "中文简报")
+        self.assertEqual(p_zh["sections"]["ledger_output"], "输出精简摘要")
+
+        # 3. Validation, prompt injection, [mission_card], /watch status, and delete/orphan-GC cleanup
+        tg = MockTelegramServer()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                cfg = self._make_config(
+                    root,
+                    token=tg.expected_token,
+                    api_base_url=tg.base_url,
+                    allowed_chat_ids=frozenset({111}),
+                    watcher_forum_chat_id=-100888,
+                    ipc_port=0,
+                )
+                mdir = cfg.watcher_missions_dir
+                # Silent RSS producer with optional .md note
+                prod_m = validate_mission(
+                    {
+                        "id": "charter-prod",
+                        "title": "Charter Prod",
+                        "status": "active",
+                        "kind": "rss",
+                        "config": {"url": "https://example.test/c.xml"},
+                        "notify": {"mode": "ledger_only"},
+                    }
+                )
+                atomic_write_json(mission_path(mdir, "charter-prod"), mdir, prod_m)
+                # Valid even WITHOUT .md
+                self.assertIsNone(validate_mission_charter(mdir, prod_m, require_runnable=True))
+                # Optional note .md on hidden producer (must be cleaned up on orphan-GC!)
+                atomic_write_text(mission_charter_path(mdir, "charter-prod"), mdir, "# Note\nUpstream RSS feed.\n")
+
+                # Synthesis mission with parameters-only JSON + authoritative <id>.md charter
+                syn_m = validate_mission(
+                    {
+                        "id": "charter-synth",
+                        "title": "AI Agent 周报",
+                        "status": "active",
+                        "kind": "synthesis",
+                        "config": {"sources": ["charter-prod"], "report": {"enabled": True}},
+                        "notify": {"mode": "telegram", "target": {"chat_id": "-100888", "thread_id": 77}},
+                    }
+                )
+                atomic_write_json(mission_path(mdir, "charter-synth"), mdir, syn_m)
+                # Legacy JSON-only without .md remains valid
+                self.assertIsNone(validate_mission_charter(mdir, syn_m, require_runnable=True))
+
+                # Oversized .md rejected
+                atomic_write_text(mission_charter_path(mdir, "charter-synth"), mdir, "x" * (MAX_MISSION_CHARTER_CHARS + 5))
+                with self.assertRaises(MissionValidationError):
+                    validate_mission_charter(mdir, syn_m, require_runnable=True)
+
+                # Charter missing required ## Relevance Criteria rejected when JSON has no fallback
+                atomic_write_text(mission_charter_path(mdir, "charter-synth"), mdir, "# Only Goal\n\n## Goal\nTrack updates.\n")
+                with self.assertRaises(MissionValidationError):
+                    validate_mission_charter(mdir, syn_m, require_runnable=True)
+
+                # Valid full bilingual charter passes
+                atomic_write_text(mission_charter_path(mdir, "charter-synth"), mdir, en_md)
+                loaded = validate_mission_charter(mdir, syn_m, require_runnable=True)
+                self.assertIsNotNone(loaded)
+                eff = resolve_effective_mission_rules(syn_m, loaded)
+                self.assertIn("每周评估上游动态", eff["goal"])
+
+                # Stage-2 synthesis prompt, [mission_card], /watch status, and collect_web_scout all use <id>.md
+                prompts_seen: list[str] = []
+
+                class _CapRunner:
+                    def run_prompt(self, prompt: str, **_kwargs) -> AgyResult:
+                        prompts_seen.append(prompt)
+                        out = {
+                            "status": "no_alert",
+                            "brief_md": "",
+                            "report_changed": False,
+                            "updated_report_md": "",
+                            "working_note_md": "",
+                        }
+                        return AgyResult(conversation_id="", status="SUCCESS", response=json.dumps(out), structured_output=out)
+
+                store = BridgeStore(cfg.db_path)
+                try:
+                    binding = store.get_or_create_binding(
+                        "telegram", "-100888", 77, "supergroup", str(cfg.alpha_workspace),
+                        topic_name="Watch: AI Agent 周报", mission_id="charter-synth",
+                    )
+                    router = BridgeRouter(
+                        cfg, store, _CapRunner(), TelegramClient(tg.expected_token, api_base_url=tg.base_url)  # type: ignore[arg-type]
+                    )
+                    _tag, card_ctx = router._build_mission_envelope_extras(binding)
+                    self.assertIn("charter=watchers/missions/charter-synth.md", card_ctx)
+                    self.assertIn("每周评估上游动态", card_ctx)
+
+                    status_txt = router._format_mission_status("charter-synth")
+                    self.assertIn("Charter: watchers/missions/charter-synth.md", status_txt)
+                    self.assertIn("每周评估上游动态", status_txt)
+
+                    res = router.handle_watcher_event(
+                        {
+                            "mission_id": "charter-synth",
+                            "event_type": "synthesis_delta",
+                            "source_deltas": {
+                                "charter-prod": [{"seq": 1, "ts": "2026-11-30T00:00:00Z", "title": "Update", "url": "https://example.test/u1", "summary": "details"}]
+                            },
+                        }
+                    )
+                    self.assertEqual(res["status"], "suppressed", res)
+                    self.assertEqual(len(prompts_seen), 1)
+                    self.assertIn("Authoritative Mission Charter", prompts_seen[0])
+                    self.assertIn("## Ledger Output", prompts_seen[0])
+                    self.assertIn("输出语言：中文", prompts_seen[0])
+
+                    # Delete synthesis -> cleans up BOTH charter-synth.md AND orphan-GC'd charter-prod.md!
+                    ok_del, _msg, _dt, pruned, _sk = router._delete_mission_with_gc("charter-synth")
+                    self.assertTrue(ok_del)
+                    self.assertEqual(pruned, ["charter-prod"])
+                    self.assertFalse(mission_charter_path(mdir, "charter-synth").exists())
+                    self.assertFalse(mission_charter_path(mdir, "charter-prod").exists())
+                    self.assertIsNone(load_mission_charter(mdir, "charter-synth"))
+                finally:
+                    store.close()
+        finally:
+            tg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

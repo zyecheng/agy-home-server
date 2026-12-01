@@ -44,6 +44,8 @@ DEFAULT_REPORT_SECTIONS = (
 )
 MAX_REPORT_HISTORY_VERSIONS = 5
 MAX_WORKING_NOTE_CHARS = 4_000
+MAX_MISSION_CHARTER_CHARS = 8_000
+MAX_MISSION_CHARTER_BYTES = 32 * 1024
 MAX_SYNTHESIS_SEARCHES_CAP = 5
 MAX_SYNTHESIS_FETCHES_CAP = 4
 EFFORT_IDLE_TIMEOUTS: dict[str, int] = {"low": 120, "medium": 180, "high": 240}
@@ -145,6 +147,12 @@ def _verify_direct_child(path: Path, base_dir: Path) -> Path:
 def mission_path(missions_dir: Path, mission_id: str) -> Path:
     mid = validate_mission_id(mission_id)
     return _ensure_contained_path(missions_dir, f"{mid}.json")
+
+
+def mission_charter_path(missions_dir: Path, mission_id: str) -> Path:
+    """Path to the optional human-readable Mission Charter SSoT (`watchers/missions/<id>.md`)."""
+    mid = validate_mission_id(mission_id)
+    return _ensure_contained_path(missions_dir, f"{mid}.md")
 
 
 def state_path(state_dir: Path, mission_id: str) -> Path:
@@ -911,3 +919,206 @@ def load_safe_state(state_dir: Path, mission: dict[str, Any]) -> dict[str, Any]:
         merged["known_entities"] = clean_ents[-MAX_KNOWN_ENTITIES:]
 
     return merged
+
+
+# ---------------------------------------------------------------------------
+# Human-Readable Mission Charter SSoT (`watchers/missions/<id>.md`)
+# ---------------------------------------------------------------------------
+
+_CHARTER_CANONICAL_KEYS = (
+    "goal",
+    "relevance_criteria",
+    "exclusions",
+    "environment",
+    "decision_lens",
+    "ledger_output",
+)
+
+_CHARTER_HEADING_ALIASES: dict[str, str] = {
+    "goal": "goal",
+    "goals": "goal",
+    "objective": "goal",
+    "目标": "goal",
+    "任务目标": "goal",
+    "relevance criteria": "relevance_criteria",
+    "relevance": "relevance_criteria",
+    "criteria": "relevance_criteria",
+    "inclusion criteria": "relevance_criteria",
+    "相关性标准": "relevance_criteria",
+    "筛选标准": "relevance_criteria",
+    "关注重点": "relevance_criteria",
+    "exclusions": "exclusions",
+    "exclusion": "exclusions",
+    "ignore": "exclusions",
+    "out of scope": "exclusions",
+    "排除项": "exclusions",
+    "忽略项": "exclusions",
+    "environment & constraints": "environment",
+    "environment and constraints": "environment",
+    "environment": "environment",
+    "constraints": "environment",
+    "context & constraints": "environment",
+    "context": "environment",
+    "环境与约束": "environment",
+    "运行环境": "environment",
+    "背景与约束": "environment",
+    "decision lens & output": "decision_lens",
+    "decision lens and output": "decision_lens",
+    "decision lens": "decision_lens",
+    "output": "decision_lens",
+    "output format": "decision_lens",
+    "决策视角与输出": "decision_lens",
+    "输出要求": "decision_lens",
+    "决策视角": "decision_lens",
+    "ledger output": "ledger_output",
+    "ledger": "ledger_output",
+    "账本输出": "ledger_output",
+    "下游账本输出": "ledger_output",
+}
+
+
+def parse_mission_charter(md_text: str) -> dict[str, Any]:
+    """Parse a human-readable Mission Charter Markdown file into structured GUI/runtime sections.
+
+    Recognizes canonical English `##` headings (e.g. `## Goal`, `## Relevance Criteria`)
+    as well as Chinese heading aliases (e.g. `## 目标`, `## 相关性标准`) so mixed-language
+    authoring and manual edits remain seamless.
+    """
+    clean_md = (md_text or "").lstrip("\ufeff").replace("\x00", "").strip()
+    title = ""
+    sections: dict[str, list[str]] = {k: [] for k in _CHARTER_CANONICAL_KEYS}
+    extra_sections: dict[str, list[str]] = {}
+    preamble: list[str] = []
+
+    current_canonical: str | None = None
+    current_extra: str | None = None
+    in_fence = False
+
+    for line in clean_md.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+        if not in_fence:
+            if not title and line.startswith("# ") and not line.startswith("##"):
+                title = line[2:].strip()
+                continue
+            if line.startswith("## "):
+                raw_h = line[3:].strip().rstrip(":：").strip()
+                norm_h = re.sub(r"\s+", " ", raw_h.lower())
+                mapped = _CHARTER_HEADING_ALIASES.get(norm_h)
+                if mapped is not None:
+                    current_canonical = mapped
+                    current_extra = None
+                else:
+                    current_canonical = None
+                    current_extra = raw_h or "Notes"
+                    extra_sections.setdefault(current_extra, [])
+                continue
+
+        if current_canonical is not None:
+            sections[current_canonical].append(line)
+        elif current_extra is not None:
+            extra_sections[current_extra].append(line)
+        else:
+            preamble.append(line)
+
+    out_sections = {k: "\n".join(v).strip() for k, v in sections.items()}
+    out_extras = {k: "\n".join(v).strip() for k, v in extra_sections.items() if "\n".join(v).strip()}
+    pre_txt = "\n".join(preamble).strip()
+    if pre_txt and not out_sections["goal"] and not any(out_sections.values()):
+        out_sections["goal"] = pre_txt
+
+    return {
+        "title": title,
+        "sections": out_sections,
+        "extra_sections": out_extras,
+        "raw_md": clean_md,
+        "char_count": len(clean_md),
+    }
+
+
+def load_mission_charter(missions_dir: Path, mission_id: str) -> dict[str, Any] | None:
+    """Safely load and parse `watchers/missions/<id>.md` if present (O_NOFOLLOW + size cap)."""
+    mid = validate_mission_id(mission_id)
+    if not missions_dir.exists() or missions_dir.is_symlink():
+        return None
+    cpath = mission_charter_path(missions_dir, mid)
+    if not cpath.exists():
+        return None
+    raw = safe_read_text(cpath, missions_dir, max_bytes=MAX_MISSION_CHARTER_BYTES)
+    if raw is None:
+        return None
+    if len(raw) > MAX_MISSION_CHARTER_CHARS:
+        raise MissionValidationError(
+            f"Mission charter '{mid}.md' exceeds {MAX_MISSION_CHARTER_CHARS} chars ({len(raw)})"
+        )
+    return parse_mission_charter(raw)
+
+
+def validate_mission_charter(
+    missions_dir: Path,
+    mission: dict[str, Any],
+    *,
+    require_runnable: bool = False,
+) -> dict[str, Any] | None:
+    """Validate optional `watchers/missions/<id>.md` against the mission spec.
+
+    - Headless Tier-A `ledger_only` producers do NOT require a `.md` charter.
+    - Existing JSON-only missions remain valid for backward compatibility.
+    - When `<id>.md` exists on an active LLM-driven mission (`synthesis`, `web_scout`, or
+      user-facing `telegram`), requires non-empty effective `## Goal` and `## Relevance Criteria`.
+    """
+    mid = validate_mission_id(str(mission["id"]))
+    charter = load_mission_charter(missions_dir, mid)
+    if charter is None:
+        return None
+    if not charter["raw_md"].strip():
+        raise MissionValidationError(f"Mission charter '{mid}.md' is empty")
+
+    kind = str(mission.get("kind") or "")
+    notify_mode = str((mission.get("notify") or {}).get("mode") or "telegram")
+    needs_charter_sections = kind in ("synthesis", "web_scout") or notify_mode != "ledger_only"
+    if require_runnable and needs_charter_sections:
+        eff = resolve_effective_mission_rules(mission, charter)
+        if not eff["goal"]:
+            raise MissionValidationError(
+                f"Mission charter '{mid}.md' requires a non-empty '## Goal' section"
+            )
+        if not eff["relevance_criteria"]:
+            raise MissionValidationError(
+                f"Mission charter '{mid}.md' requires a non-empty '## Relevance Criteria' section"
+            )
+    return charter
+
+
+def resolve_effective_mission_rules(
+    mission: dict[str, Any],
+    charter: dict[str, Any] | None,
+) -> dict[str, str]:
+    """Merge `<id>.md` charter (authoritative when present) with legacy JSON fields."""
+    cfg = mission.get("config") if isinstance(mission.get("config"), dict) else {}
+    sec = charter.get("sections") if isinstance(charter, dict) and isinstance(charter.get("sections"), dict) else {}
+
+    json_goal = str(cfg.get("analysis_goal") or "").strip()
+    json_crit = str(mission.get("relevance_criteria") or "").strip()
+    json_lens = str(cfg.get("decision_lens") or "").strip()
+    raw_excl = mission.get("exclusions") or []
+    json_excl = "; ".join(str(e).strip() for e in raw_excl if str(e).strip())
+
+    goal = str(sec.get("goal") or "").strip() or json_goal or json_crit
+    relevance = str(sec.get("relevance_criteria") or "").strip() or json_crit
+    exclusions = str(sec.get("exclusions") or "").strip() or json_excl
+    environment = str(sec.get("environment") or "").strip()
+    decision_lens = str(sec.get("decision_lens") or "").strip() or json_lens
+    ledger_output = str(sec.get("ledger_output") or "").strip()
+    charter_md = str((charter or {}).get("raw_md") or "").strip()
+
+    return {
+        "goal": goal,
+        "relevance_criteria": relevance,
+        "exclusions": exclusions,
+        "environment": environment,
+        "decision_lens": decision_lens,
+        "ledger_output": ledger_output,
+        "charter_md": charter_md,
+    }

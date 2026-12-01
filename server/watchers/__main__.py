@@ -14,7 +14,14 @@ from pathlib import Path
 from ..config import WatcherRuntimeConfig, load_ipc_client_settings, post_bridge_ipc, resolve_env_file
 from .collectors import probe_url
 from .graph import validate_graph
-from .schema import LOOKBACK_DAYS_RE, MissionValidationError, list_missions, load_mission, write_trigger_file
+from .schema import (
+    LOOKBACK_DAYS_RE,
+    MissionValidationError,
+    list_missions,
+    load_mission,
+    validate_mission_charter,
+    write_trigger_file,
+)
 
 
 def _cmd_topic(args: argparse.Namespace) -> int:
@@ -233,6 +240,11 @@ def main(argv: list[str] | None = None) -> int:
             missions_dir = cfg.missions_dir
         try:
             mission = load_mission(missions_dir, ns.id, require_runnable=True)
+            charter = (
+                validate_mission_charter(missions_dir, mission, require_runnable=True)
+                if mission is not None
+                else None
+            )
         except MissionValidationError as exc:
             print(json.dumps({"ok": False, "mission_id": ns.id, "error": str(exc)}, indent=2))
             return 1
@@ -251,6 +263,7 @@ def main(argv: list[str] | None = None) -> int:
                     "mission_id": mission["id"],
                     "status": mission["status"],
                     "kind": mission["kind"],
+                    "has_charter": charter is not None,
                     "interval_minutes": (mission.get("schedule") or {}).get("interval_minutes"),
                 },
                 indent=2,
@@ -268,8 +281,10 @@ def main(argv: list[str] | None = None) -> int:
         try:
             missions = list_missions(missions_dir)
             for m in missions:
-                if m.get("status") == "active":
+                is_active = m.get("status") == "active"
+                if is_active:
                     load_mission(missions_dir, str(m["id"]), require_runnable=True)
+                validate_mission_charter(missions_dir, m, require_runnable=is_active)
             graph = validate_graph(missions)
         except MissionValidationError as exc:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))

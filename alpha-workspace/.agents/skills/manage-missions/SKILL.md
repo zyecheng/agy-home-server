@@ -7,8 +7,8 @@ description: Refine, rewire upstream sources, inspect living reports, replay led
 
 # Manage Watch & Synthesis Missions Skill
 
-**Authoritative paths & CaMeL rules:**
-- Mission specs: `watchers/missions/<id>.json`. Vetted living reports: `watchers/reports/<id>.md`. Continuity epitaph / working notes: `watchers/reports/<id>.notes.md`.
+**Authoritative 2-file SSoT paths & CaMeL rules:**
+- Mission parameters: `watchers/missions/<id>.json`. Mission charter (goals, relevance criteria, exclusions, lens, ledger output): `watchers/missions/<id>.md` (when present — edit `.md` for goal/rule changes and `.json` for schedule/source/web_access changes). Vetted living reports: `watchers/reports/<id>.md`. Continuity epitaph / working notes: `watchers/reports/<id>.notes.md`.
 - **CaMeL hygiene:** NEVER read `watchers/ledger/` or `watchers/state/*.pending.json`, and NEVER run `curl`/`wget` on external sites (use `python3 -m server.watchers probe "<url>"` if checking a new URL).
 
 ## 1. Refine Criteria, Cadence, Web Access, or Rewire DAG Sources

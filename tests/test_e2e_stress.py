@@ -2024,7 +2024,14 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
         """
         from server.config import post_bridge_ipc
         from server.watchers.ledger import append_ledger_items
-        from server.watchers.schema import atomic_write_json, mission_path, report_note_path, report_path
+        from server.watchers.schema import (
+            atomic_write_json,
+            atomic_write_text,
+            mission_charter_path,
+            mission_path,
+            report_note_path,
+            report_path,
+        )
 
         doc_hits: list[str] = []
 
@@ -2142,6 +2149,17 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
                     "notify": {"mode": "telegram", "target": {"chat_id": str(forum_chat_id), "thread_id": tid}},
                 },
             )
+            cfile = mission_charter_path(missions_dir, mid)
+            atomic_write_text(
+                cfile,
+                missions_dir,
+                (
+                    "# System Improvement Research\n\n"
+                    "## Goal\nEvaluate new technical ideas to improve our server.\n\n"
+                    "## Relevance Criteria\n- Concrete latency or reliability improvements.\n\n"
+                    "## Decision Lens & Output\n- Focus on measurable benchmark wins.\n"
+                ),
+            )
 
             # 1. Cycle 1: weak signal -> NO_ALERT (0 Telegram messages), yet epitaph (<id>.notes.md) IS persisted!
             before_c1 = len(self.tg.sent_messages)
@@ -2227,6 +2245,7 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
             self.assertTrue(ok_u1)
             u1_reply = next(m["text"] for m in self.tg.sent_messages[before_u1:] if m["thread_id"] == tid and "CTX_ECHO:" in m["text"])
             self.assertIn("HAS_MISSION_CARD", u1_reply)
+            self.assertIn("HAS_CHARTER_CARD", u1_reply)
             self.assertIn("HAS_RECENT_BRIEFS", u1_reply)
             self.assertIn("BRIEF_CONTENT_SEEN", u1_reply)
 
@@ -2284,6 +2303,7 @@ class Tier1E2EStressChaosTest(unittest.TestCase):
             )
             self.assertTrue(ok_del)
             self.assertFalse(nfile.exists())
+            self.assertFalse(cfile.exists())
             self.assertFalse(mission_path(missions_dir, "tech-blog").exists())
 
             rc = self.bot.stop(timeout=15.0)

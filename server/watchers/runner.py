@@ -42,6 +42,7 @@ from .schema import (
     is_valid_mission_id,
     list_missions,
     load_mission,
+    load_mission_charter,
     load_safe_state,
     mission_path,
     parse_iso_timestamp,
@@ -691,6 +692,10 @@ class WatcherRunner:
                 except MissionValidationError:
                     prior_note = ""
             try:
+                try:
+                    inv_charter = load_mission_charter(self.config.missions_dir, mid)
+                except MissionValidationError:
+                    inv_charter = None
                 research_context = investigate_synthesis_deltas(
                     mission,
                     source_deltas=selected_by_source,
@@ -700,6 +705,7 @@ class WatcherRunner:
                     scout_sandbox_dir=self.config.scout_sandbox_dir,
                     brain_dir=self.config.agy_brain_dir,
                     allow_loopback_for_tests=self.allow_loopback_for_tests,
+                    charter=inv_charter,
                 )
             except Exception as exc:
                 log.warning("Quarantined research investigator failed for %s: %s", mid, exc)
@@ -785,12 +791,17 @@ class WatcherRunner:
                 mission, state, allow_loopback_for_tests=self.allow_loopback_for_tests
             )
         if kind == "web_scout":
+            try:
+                scout_charter = load_mission_charter(self.config.missions_dir, str(mission["id"]))
+            except MissionValidationError:
+                scout_charter = None
             return collect_web_scout(
                 mission,
                 state,
                 agy_runner=self.agy_runner,
                 scout_sandbox_dir=self.config.scout_sandbox_dir,
                 brain_dir=self.config.agy_brain_dir,
+                charter=scout_charter,
             )
         raise MissionValidationError(f"Unsupported mission kind: {kind}")
 

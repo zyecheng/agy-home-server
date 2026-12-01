@@ -378,6 +378,8 @@ def main() -> int:
         flags: list[str] = []
         if "[mission_card:" in prompt:
             flags.append("HAS_MISSION_CARD")
+            if "charter=watchers/missions/" in prompt:
+                flags.append("HAS_CHARTER_CARD")
         if "<recent_briefs_" in prompt:
             flags.append("HAS_RECENT_BRIEFS")
             if "FETCHED_SPEC_OK" in prompt:
