@@ -42,16 +42,19 @@ All mission data lives flat under `~/missions/` — persona-free and immediately
 │       ├── hooks.json                      # Single immutable hook config (hook_approve.py)
 │       ├── agents/                         # Optional UI-adapter personas (e.g. alpha/agent.md for Telegram/Voice only)
 │       └── skills/                         # Shared global skills (create-mission, manage-missions, deep-research, commit-audit)
-├── missions/                               # Canonical Mission Root (persona-free)
+├── missions/                               # Canonical Mission Root (persona-free, vanilla `agy`)
 │   ├── GEMINI.md                           # Always-on shared Mission General Operating Rules (inherited by all missions!)
-│   ├── profile.md                          # Optional shared reader baseline ("Already Known", stack, style)
-│   ├── taste_log.md                        # Optional append-only [HIT]/[MISS] calibration log
+│   ├── profile.md                          # Optional shared reader baseline (opt-in via mount_shared_profile)
+│   ├── taste_log.md                        # Optional append-only [HIT]/[MISS] calibration log (opt-in)
 │   └── <mission_id>/                       # 100% of one Mission in ONE folder
 │       ├── mission.json                    # Host-owned schedule, isolation, timeouts & merge policy (ALWAYS :ro!)
 │       ├── workspace/ (.git)               # GEMINI.md, charter.md, sources.md, .agents/skills/, scripts/
 │       ├── state/     (.git)               # Private self-memory & mission-owned cursors/ETags (optional)
-│       ├── output/    (.git)               # Public deliverable (README.md + arbitrary task files)
-│       └── inbox/                          # Staged attachments for Liaison chat (TTL-pruned)
+│       └── output/    (.git)               # Public deliverable (README.md + arbitrary task files)
+├── alpha/                                  # Chief-of-Staff UI Workspace (outside ~/missions/; Telegram & future Voice/Video)
+│   ├── GEMINI.md                           # Alpha bilingual persona & Chief-of-Staff navigation rules
+│   ├── .agents/skills/manage-missions/     # Telegram-focused mission status, triage, tuning & summary skill
+│   └── inbox/                              # Staged inbound Telegram media/attachments (TTL-pruned)
 └── agy-server/                             # Core daemon, UI adapters, .env, data/bridge.db
 ```
 
@@ -203,9 +206,10 @@ Because the Core Microkernel is headless and persona-free, **UI adapters cleanly
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Persona strictly on human-to-human UI adapters:** Telegram (1:1 DM Concierge + per-mission Forum Topic Liaison) and future Voice / Video ("battle room") calls apply the **Alpha persona** (via `~/.gemini/config/agents/alpha/agent.md` or `alpha-voice/agent.md`) to keep a natural human-to-human feel. Direct CLI logins, sandbox workers, and technical tooling stay 100% **vanilla `agy`** (`alpha-ssh` is retired).
-- **Shared Liaison per Mission:** Each mission has **one** persistent Liaison `conversation_id` (`cwd = ~/missions/<id>/workspace`, `--add-dir state output`) backing its Telegram Forum Topic and Web GUI chat panel without ever blocking background runs.
-- **Safe Anywhere Web GUI Access (Tailscale):** Core + Web GUI binds strictly to `127.0.0.1` (zero open home-router ports). Exposing it via **`tailscale serve --bg http://127.0.0.1:8765`** provides automatic WireGuard encryption, valid HTTPS (`https://<host>.<tailnet>.ts.net`), mobile/laptop access from anywhere, and verified `Tailscale-User-Login` identity headers (enforced fail-closed alongside a local token).
+- **Dedicated Alpha Chief-of-Staff Workspace (`~/alpha/`, outside `~/missions/`):** Telegram (1:1 DM + per-mission Forum Topics) and future human-to-human Voice / Video ("battle room") adapters run with `cwd = ~/alpha` (`--add-dir ~/missions`), inheriting `~/alpha/GEMINI.md` and Telegram-focused chief-of-staff skills (`manage-missions`, plus global `create-mission`). Direct CLI logins, sandbox workers, and deep mission authoring stay 100% **vanilla `agy`** (`alpha-ssh` is retired).
+- **Telegram-Owned Conversations (No Cross-UI Shared Liaison Sync):** Rather than syncing one live `agy_conversation_id` across Telegram, Web GUI, and CLI, Telegram owns one dedicated Alpha DM conversation (`thread_id=0`, cross-mission navigation) and one dedicated Forum Topic per mission (push notifications, `[Merge]`/`[Discard]` PR cards, Overseer alerts, and lightweight mission-focused discussion tagged `[mission: <id>]`). For deep dives or complex mission design, simply open a fresh vanilla `agy` session pointing at `~/missions/<id>/workspace`.
+- **Human-Driven Alpha Read Trust + Mutating Approval Gate:** In Telegram turns (`AGY_BRIDGE_ORIGIN=bridge`), `hook_approve.py` auto-allows reads across `~/alpha/` and canonical `~/missions/` (which have already passed Stage-A + Stage-B scrutiny), hard-denies host secrets (`.env`, `~/.gemini`, `~/.ssh`, `data/`), and routes all mutating file edits and shell commands to Telegram **`[Approve]` / `[Deny]`** inline buttons.
+- **Safe Anywhere Web GUI Access (Tailscale — Milestone 3):** Core IPC (`127.0.0.1:8765`) stays `X-Bridge-Token`-only; the Milestone 3 Web GUI binds a dedicated loopback listener exposed via **`tailscale serve`** with verified `Tailscale-User-Login` headers and strict CSP / `Content-Disposition: attachment` isolation for raw `.html`/`.svg` repo files.
 
 ---
 
@@ -250,9 +254,8 @@ server/ (clean v3 package on v3 branch)
 │   ├── scheduler.py        # Unconditional cron/interval loop + per-mission run locks
 │   └── api.py              # Localhost HTTP/JSON + SSE Core API (serving Web GUI, Telegram, & Liaison CLI)
 ├── ui/
-│   ├── telegram.py         # Alpha-persona Forum Topic Liaison per mission, DM Concierge, [Merge]/[Discard], PNGs
-│   ├── liaison.py          # Shared per-mission Liaison & Alpha Concierge turn controller
-│   └── web/                # Lightweight pull-first Web GUI (mission browser, Git diff/PR merge, shared chat)
+│   ├── telegram.py         # Single-daemon Telegram adapter: Alpha DM + per-mission Forum Topics, [Merge]/[Discard], [Approve]/[Deny]
+│   └── web/                # Lightweight pull-first Web GUI (Milestone 3: repo browser, Git diff/PR merge, tailscale serve)
 ├── hooks/
 │   └── hook_approve.py     # Global ~/.gemini/config/hooks.json guard (0-tool lockout, /tmp/run-<id> confinement, approvals)
 └── utils/                  # Cherry-picked: telegram_client.py, formatting.py, attachments.py, ssrf.py, cron.py, agy_runner.py, transcript.py, approvals.py, health.py
@@ -264,5 +267,5 @@ server/ (clean v3 package on v3 branch)
    - **Tier 1 (Offline Subsystem Unit/Contract Suites):** `test_missions_and_git.py`, `test_hooks_and_scrutinizer.py`, `test_scheduler_api_cli.py` (18 tests, 0 LLM).
    - **Tier 2 (Live `agy --sandbox` Security & Daemon E2E, `RUN_LIVE_AGY_E2E=1`):** `test_live_sandbox_v3.py`, `test_e2e_sandbox_security.py` (OS-level secret/loopback/peer masking, `private_none` egress block, symlink & prompt-injection scrutiny), `test_e2e_daemon_overseer.py` (live `systemd` API/SSE + real timeout Overseer).
    - **Tier 3 (Live User-Journey Qualification, `RUN_QUAL_TESTS=1`, optional `KEEP_QUAL_TRANSCRIPTS=1`):** `test_qual_user_journeys.py` covering `create-mission` Mode 1/2, open-web Mountain View Piano discovery + quiet run, 3-run `check_due.py` + `workspace/` PR merge gate, and multi-mission unidirectional peer isolation.
-2. **Milestone 2 — Telegram UI Adapter, Alpha Persona & Shared Mission Liaison (Next):** `ui/telegram.py` + `ui/liaison.py` + global skills (`manage-missions`, `deep-research`) — Forum Topic per mission, `[Merge]`/`[Discard]` inline cards, and 1:1 DM Alpha Concierge.
-3. **Milestone 3 — Pull-First Web GUI + Tailscale:** `ui/web/` dashboard (repo browser, side-by-side Git diff PR merges, `sources.md` viewer, shared Liaison chat) served privately via `tailscale serve`.
+2. **Milestone 2 — Telegram UI Adapter & `~/alpha/` Chief-of-Staff (In Progress):** `alpha-workspace/` (`GEMINI.md` + `manage-missions` skill deployed to `~/alpha/`) + `server/ui/telegram.py` wired into `server.cli serve` — dedicated Alpha DM + per-mission Forum Topics, event-driven push notifications (silent on quiet runs), inline `[Merge]`/`[Discard]` PR cards, Overseer failure alerts, and interactive `[Approve]`/`[Deny]` tool approvals.
+3. **Milestone 3 — Pull-First Web GUI + Tailscale:** `ui/web/` dashboard (repo browser, side-by-side Git diff PR merges, `sources.md` viewer) served privately via `tailscale serve` on a dedicated listener with strict CSP/attachment isolation for `.html`/`.svg`.
