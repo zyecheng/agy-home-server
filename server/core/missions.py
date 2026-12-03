@@ -225,6 +225,7 @@ def validate_mission_spec(
         raise MissionValidationError(
             f"isolation.max_duration_seconds ({max_duration}) must be >= idle_timeout_seconds ({idle_timeout})"
         )
+    mount_shared_profile = bool(raw_iso.get("mount_shared_profile", False))
 
     # Merge policy (CRITICAL INVARIANT: workspace is ALWAYS human_approve)
     raw_mp = data.get("merge_policy") if isinstance(data.get("merge_policy"), dict) else {}
@@ -249,6 +250,7 @@ def validate_mission_spec(
         raise MissionValidationError(
             f"Invalid merge_policy.output {out_policy!r}; expected {VALID_MERGE_MODES}"
         )
+    verify_new_urls = bool(raw_mp.get("verify_new_urls_in_transcript", False))
 
     return {
         "schema_version": 3,
@@ -261,6 +263,7 @@ def validate_mission_spec(
             "backend": backend,
             "network": network,
             "readable_peer_outputs": readable_peers,
+            "mount_shared_profile": mount_shared_profile,
             "effort": effort,
             "idle_timeout_seconds": idle_timeout,
             "max_duration_seconds": max_duration,
@@ -270,6 +273,7 @@ def validate_mission_spec(
             "state": st_policy,
             "output": out_policy,
             "output_kind": out_kind,
+            "verify_new_urls_in_transcript": verify_new_urls,
         },
     }
 

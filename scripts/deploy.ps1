@@ -43,6 +43,10 @@ cp "`$REMOTE_DIR/global-config/missions-GEMINI.md" ~/missions/GEMINI.md
 if command -v apparmor_parser >/dev/null 2>&1; then
     sudo cp "`$REMOTE_DIR/global-config/apparmor/agy" /etc/apparmor.d/agy
     sudo apparmor_parser -r /etc/apparmor.d/agy
+    if [ -f "`$REMOTE_DIR/global-config/apparmor/bwrap" ]; then
+        sudo cp "`$REMOTE_DIR/global-config/apparmor/bwrap" /etc/apparmor.d/bwrap
+        sudo apparmor_parser -r /etc/apparmor.d/bwrap
+    fi
 fi
 sudo systemctl disable --now agy-watcher.timer agy-watcher-run.path agy-watcher.service 2>/dev/null || true
 sudo rm -f /etc/systemd/system/agy-watcher.service /etc/systemd/system/agy-watcher.timer /etc/systemd/system/agy-watcher-run.path

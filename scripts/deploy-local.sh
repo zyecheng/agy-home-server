@@ -139,6 +139,10 @@ sudo install -m 644 -o "$SERVICE_USER" -g "$SERVICE_USER" \
 if command -v apparmor_parser >/dev/null 2>&1; then
     install_rewritten "$TARGET_DIR/global-config/apparmor/agy" "/etc/apparmor.d/agy" "root"
     sudo apparmor_parser -r /etc/apparmor.d/agy
+    if [[ -f "$TARGET_DIR/global-config/apparmor/bwrap" ]]; then
+        install_rewritten "$TARGET_DIR/global-config/apparmor/bwrap" "/etc/apparmor.d/bwrap" "root"
+        sudo apparmor_parser -r /etc/apparmor.d/bwrap
+    fi
 fi
 
 sudo systemctl disable --now agy-watcher.timer agy-watcher-run.path agy-watcher.service 2>/dev/null || true

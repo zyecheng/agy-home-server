@@ -62,6 +62,8 @@ WRITE_TOOLS = frozenset(
 )
 WEB_TOOLS = frozenset({"search_web", "read_url_content", "fetch_url"})
 TASK_MONITOR_TOOLS = frozenset({"manage_task", "command_status"})
+SUBAGENT_COMMS_TOOLS = frozenset({"send_message", "manage_subagents"})
+_FORBIDDEN_SUBAGENT_TYPES = frozenset({"browser"})
 
 _PATH_ARG_KEYS = (
     "Path",
@@ -227,6 +229,25 @@ def _evaluate_sandbox_mode(
         return _allow()
 
     if tool_name in TASK_MONITOR_TOOLS:
+        return _allow()
+
+    if tool_name in SUBAGENT_COMMS_TOOLS:
+        return _allow()
+
+    if tool_name == "define_subagent":
+        if tool_input.get("EnableMCPTools") or tool_input.get("enableMcpTools"):
+            return _deny("define_subagent with EnableMCPTools is forbidden in sandbox mode")
+        return _allow()
+
+    if tool_name == "invoke_subagent":
+        sub_type = str(tool_input.get("TypeName") or tool_input.get("typeName") or "").strip().lower()
+        if not sub_type:
+            return _deny("invoke_subagent missing TypeName")
+        if sub_type in _FORBIDDEN_SUBAGENT_TYPES:
+            return _deny(f"subagent type '{sub_type}' is forbidden in sandbox mode")
+        ws_mode = str(tool_input.get("Workspace") or tool_input.get("workspace") or "inherit").strip().lower()
+        if ws_mode != "inherit":
+            return _deny(f"invoke_subagent Workspace='{ws_mode}' is forbidden in sandbox mode (must be 'inherit')")
         return _allow()
 
     if tool_name in WEB_TOOLS:
