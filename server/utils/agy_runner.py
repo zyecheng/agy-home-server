@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .config import BridgeConfig
 from .transcript import is_safe_conversation_id
 
 log = logging.getLogger("agy-bridge.runner")
@@ -29,6 +28,13 @@ _SENSITIVE_ENV_PREFIXES = ("TELEGRAM_", "BRIDGE_IPC_", "WATCHER_", "AGY_SCOUT_")
 _STRIPPED_ENV_KEYS = frozenset(
     {
         "AGY_WATCHER_BRIEFING",
+        "AGY_WATCHER_BRIEFING_NO_FINISH",
+        "AGY_SANDBOX_ROOT",
+        "AGY_SANDBOX_MISSION_ID",
+        "AGY_SANDBOX_NETWORK",
+        "AGY_SANDBOX_RO_PATHS",
+        "AGY_BRIDGE_WORKSPACE",
+        "AGY_MISSION_ID",
         "NOTIFY_SOCKET",
         "WATCHDOG_PID",
         "WATCHDOG_USEC",
@@ -159,7 +165,7 @@ class _CliSettings:
 
 
 class AgyRunner:
-    def __init__(self, config: BridgeConfig | _CliSettings) -> None:
+    def __init__(self, config: Any) -> None:
         self.config = config
 
     @classmethod
@@ -349,6 +355,9 @@ class AgyRunner:
         *,
         conversation_id: str | None = None,
         workspace_dir: Path | None = None,
+        add_dirs: list[Path] | None = None,
+        sandbox: bool = False,
+        agent: str = "",
         timeout_seconds: int | None = None,
         idle_timeout_seconds: float | None = None,
         binding_id: int | None = None,
@@ -356,12 +365,15 @@ class AgyRunner:
         extra_env: dict[str, str] | None = None,
         json_schema: str | None = None,
         settings_file: Path | None = None,
+        settings_json: str | None = None,
         effort: str = "",
         create_workspace: bool = True,
         on_process_start: Callable[[subprocess.Popen], None] | None = None,
         on_process_end: Callable[[subprocess.Popen], None] | None = None,
     ) -> AgyResult:
-        cwd = workspace_dir or self.config.alpha_workspace
+        cwd = workspace_dir or getattr(self.config, "missions_dir", None) or getattr(
+            self.config, "alpha_workspace", Path.cwd()
+        )
         if create_workspace:
             cwd.mkdir(parents=True, exist_ok=True)
 
@@ -377,6 +389,13 @@ class AgyRunner:
             "stream-json" if use_stream else "json",
             "--disable-slash-commands",
         ]
+        if sandbox:
+            cmd.append("--sandbox")
+        if agent.strip():
+            cmd.extend(["--agent", agent.strip()])
+        if add_dirs:
+            for extra_dir in add_dirs:
+                cmd.extend(["--add-dir", str(extra_dir)])
         if conversation_id:
             if not is_safe_conversation_id(conversation_id):
                 raise ValueError(f"Unsafe conversation_id: {conversation_id!r}")
@@ -389,7 +408,9 @@ class AgyRunner:
             cmd.extend(["--print-timeout", f"{eff_timeout}s"])
         if json_schema:
             cmd.extend(["--json-schema", json_schema])
-        if settings_file is not None:
+        if settings_json is not None:
+            cmd.extend(["--settings", settings_json])
+        elif settings_file is not None:
             cmd.extend(["--settings", str(settings_file)])
         cmd.extend(["-p", prompt])
 

@@ -22,10 +22,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..config import BridgeConfig, resolve_env_file
-from ..db import BridgeStore
-from ..telegram_client import TelegramClient
-from .schema import atomic_write_json, safe_read_json
+from ..core.config import ServerConfig, atomic_write_json, resolve_env_file, safe_read_json
+from ..core.db import MissionStore
+from .telegram_client import TelegramClient
 
 log = logging.getLogger("agy-bridge.health")
 
@@ -147,11 +146,11 @@ def run_online_sqlite_backup(
     return target, None
 
 
-def resolve_alert_chat_id(config: BridgeConfig) -> str | None:
+def resolve_alert_chat_id(config: ServerConfig) -> str | None:
     """Resolve DM alert target: read-only bridge.db -> ALLOWED_CHAT_IDS -> ALLOWED_USER_IDS."""
     if config.db_path.exists():
         try:
-            store = BridgeStore(config.db_path, read_only=True)
+            store = MissionStore(config.db_path, read_only=True)
             try:
                 primary = store.get_primary_dm_binding("telegram")
                 if primary is not None:
@@ -168,7 +167,7 @@ def resolve_alert_chat_id(config: BridgeConfig) -> str | None:
 
 
 def run_health_check(
-    config: BridgeConfig,
+    config: ServerConfig,
     *,
     telegram: TelegramClient | None = None,
     oauth_path: Path | None = None,
@@ -214,7 +213,7 @@ def run_health_check(
     prev_state: dict[str, Any] = {}
     if state_dir.exists():
         try:
-            prev_state = safe_read_json(state_file, state_dir) or {}
+            prev_state = safe_read_json(state_file) or {}
         except Exception:
             prev_state = {}
 
@@ -273,7 +272,6 @@ def run_health_check(
     try:
         atomic_write_json(
             state_file,
-            state_dir,
             {"last_check_at": now, "active_faults": next_active},
         )
     except OSError as exc:
@@ -295,7 +293,7 @@ def main() -> int:
     )
     repo_root = Path(__file__).resolve().parent.parent.parent
     env_file = resolve_env_file(repo_root)
-    config = BridgeConfig.from_env(env_file)
+    config = ServerConfig.from_env(env_file)
     result = run_health_check(config)
     print(json.dumps(result))
     return 0
