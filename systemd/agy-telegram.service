@@ -31,8 +31,8 @@ CapabilityBoundingSet=
 PrivateTmp=yes
 UMask=0077
 ProtectSystem=strict
-ReadWritePaths=/home/agy/agy-server/data /home/agy/missions /home/agy/.gemini/antigravity-cli
-ReadOnlyPaths=/home/agy/agy-server /home/agy/missions/GEMINI.md /home/agy/.gemini/config -/home/agy/.gemini/antigravity-cli/settings.json
+ReadWritePaths=/home/agy/agy-server/data /home/agy/missions /home/agy/alpha /home/agy/.gemini/antigravity-cli
+ReadOnlyPaths=/home/agy/agy-server /home/agy/missions/GEMINI.md /home/agy/alpha/GEMINI.md /home/agy/alpha/.agents /home/agy/.gemini/config -/home/agy/.gemini/antigravity-cli/settings.json
 InaccessiblePaths=/home/agy/.ssh
 
 [Install]

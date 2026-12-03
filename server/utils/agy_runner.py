@@ -34,6 +34,7 @@ _STRIPPED_ENV_KEYS = frozenset(
         "AGY_SANDBOX_NETWORK",
         "AGY_SANDBOX_RO_PATHS",
         "AGY_BRIDGE_WORKSPACE",
+        "AGY_BRIDGE_READ_ROOTS",
         "AGY_MISSION_ID",
         "NOTIFY_SOCKET",
         "WATCHDOG_PID",

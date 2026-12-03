@@ -323,11 +323,17 @@ class ServerConfig:
     approval_timeout_seconds: float = 120.0
     max_inline_chars: int = 3500
     use_agy_sandbox: bool = True
+    alpha_dir: Path | None = None
+
+    @property
+    def effective_alpha_dir(self) -> Path:
+        """Chief-of-Staff UI workspace (`~/alpha/`, outside `~/missions/`)."""
+        return self.alpha_dir if self.alpha_dir is not None else (self.missions_dir.parent / "alpha")
 
     @property
     def alpha_workspace(self) -> Path:
-        """Backward-compatible alias pointing to missions_dir for shared utility helpers."""
-        return self.missions_dir
+        """Workspace path for Chief-of-Staff UI turns."""
+        return self.effective_alpha_dir
 
     @property
     def profile_path(self) -> Path:
@@ -368,6 +374,8 @@ class ServerConfig:
             get("BRIDGE_IPC_TOKEN_PATH", str(db_path.parent / "ipc.token"))
         )
         missions_dir = Path(get("MISSIONS_DIR", str(home / "missions")))
+        alpha_dir_raw = get("ALPHA_DIR", "").strip()
+        alpha_dir = Path(alpha_dir_raw) if alpha_dir_raw else (home / "alpha")
         runs_tmp_raw = get("RUNS_TMP_DIR", "").strip()
         runs_tmp_dir = Path(runs_tmp_raw) if runs_tmp_raw else Path(tempfile.gettempdir())
         telegram_api_base_url = validate_telegram_api_base_url(
@@ -414,4 +422,5 @@ class ServerConfig:
             ),
             max_inline_chars=max(500, _parse_int(get("MAX_INLINE_CHARS", "3500"), 3500)),
             use_agy_sandbox=use_agy_sandbox,
+            alpha_dir=alpha_dir,
         )

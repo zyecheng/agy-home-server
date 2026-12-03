@@ -60,6 +60,7 @@ if [[ -z "$TARGET_DIR" ]]; then
 fi
 
 MISSIONS_DIR="$SERVICE_HOME/missions"
+ALPHA_DIR="$SERVICE_HOME/alpha"
 GEMINI_CFG="$SERVICE_HOME/.gemini/config"
 
 if [[ "$(readlink -f "$REPO_ROOT")" == "$(readlink -f "$TARGET_DIR")" ]]; then
@@ -77,15 +78,17 @@ echo "Deploying v3 $REPO_ROOT -> $TARGET_DIR (service user: $SERVICE_USER)..."
 sudo install -d -o "$SERVICE_USER" -g "$SERVICE_USER" \
     "$TARGET_DIR" \
     "$MISSIONS_DIR" \
+    "$ALPHA_DIR/.agents/skills/manage-missions" \
     "$GEMINI_CFG/skills/create-mission" \
     "$GEMINI_CFG/skills/commit-audit"
 
 sudo install -d -m 700 -o "$SERVICE_USER" -g "$SERVICE_USER" \
     "$TARGET_DIR/data" \
     "$TARGET_DIR/data/backups" \
-    "$TARGET_DIR/data/staged_merges"
+    "$TARGET_DIR/data/staged_merges" \
+    "$ALPHA_DIR/inbox"
 
-sudo rm -rf "$TARGET_DIR/server" "$TARGET_DIR/tests" "$TARGET_DIR/global-config" "$TARGET_DIR/systemd"
+sudo rm -rf "$TARGET_DIR/server" "$TARGET_DIR/tests" "$TARGET_DIR/global-config" "$TARGET_DIR/alpha-workspace" "$TARGET_DIR/systemd"
 
 tar -C "$REPO_ROOT" \
     --exclude=".git" \
@@ -97,7 +100,7 @@ tar -C "$REPO_ROOT" \
     --exclude="watcher-ipc" \
     -cf - . | sudo -u "$SERVICE_USER" tar -xf - -C "$TARGET_DIR"
 
-sudo find "$TARGET_DIR/server" "$TARGET_DIR/systemd" "$TARGET_DIR/global-config" "$TARGET_DIR/tests" \
+sudo find "$TARGET_DIR/server" "$TARGET_DIR/systemd" "$TARGET_DIR/global-config" "$TARGET_DIR/alpha-workspace" "$TARGET_DIR/tests" \
     -type f -exec sed -i 's/\r$//' {} +
 
 sudo chmod +x \
@@ -135,6 +138,10 @@ sudo install -m 644 -o "$SERVICE_USER" -g "$SERVICE_USER" \
     "$TARGET_DIR/global-config/skills/commit-audit/SKILL.md" "$GEMINI_CFG/skills/commit-audit/SKILL.md"
 sudo install -m 644 -o "$SERVICE_USER" -g "$SERVICE_USER" \
     "$TARGET_DIR/global-config/missions-GEMINI.md" "$MISSIONS_DIR/GEMINI.md"
+sudo install -m 644 -o "$SERVICE_USER" -g "$SERVICE_USER" \
+    "$TARGET_DIR/alpha-workspace/GEMINI.md" "$ALPHA_DIR/GEMINI.md"
+sudo install -m 644 -o "$SERVICE_USER" -g "$SERVICE_USER" \
+    "$TARGET_DIR/alpha-workspace/.agents/skills/manage-missions/SKILL.md" "$ALPHA_DIR/.agents/skills/manage-missions/SKILL.md"
 
 if command -v apparmor_parser >/dev/null 2>&1; then
     install_rewritten "$TARGET_DIR/global-config/apparmor/agy" "/etc/apparmor.d/agy" "root"

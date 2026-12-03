@@ -325,29 +325,37 @@ def _evaluate_bridge_mode(
     raw_path = _extract_path_arg(tool_input)
     target = _resolve_candidate(raw_path, cwd) if raw_path else None
 
-    # Always block writes to secrets / hook configs even in interactive Liaison mode
+    # Always block writes to secrets / hook configs even in interactive Alpha bridge mode
     if tool_name in WRITE_TOOLS and target is not None:
         if _is_sensitive_host_path(target):
             return _deny("modifying sensitive host files/configs is forbidden via bridge")
         norm = _norm_posix(target)
         if norm.endswith("/.agents/hooks.json") or norm.endswith("/.agents/settings.json"):
             return _deny("modifying .agents/hooks.json or settings.json is forbidden via bridge")
-        if target.name in _FORBIDDEN_WRITE_BASENAMES:
+        if target.name in ("ipc.token", "bridge.db"):
             return _deny(f"modifying {target.name} directly is forbidden via bridge")
 
-    # Auto-allow safe reads inside bridge workspace (if configured)
-    bridge_ws = env.get("AGY_BRIDGE_WORKSPACE", "").strip()
-    if tool_name in READ_TOOLS and bridge_ws:
-        ws_root = Path(bridge_ws)
-        ro_roots = [ws_root]
-        missions_parent = ws_root.parent
-        for shared in ("GEMINI.md", "profile.md", "taste_log.md"):
-            sp = missions_parent / shared
-            if sp.exists():
-                ro_roots.append(sp)
+    # Auto-allow safe reads across bridge workspace + configured read roots (e.g. ~/alpha and ~/missions)
+    if tool_name in READ_TOOLS:
+        ro_roots: list[Path] = []
+        bridge_ws = env.get("AGY_BRIDGE_WORKSPACE", "").strip()
+        if bridge_ws:
+            ws_root = Path(bridge_ws)
+            ro_roots.append(ws_root)
+            for shared in ("GEMINI.md", "profile.md", "taste_log.md"):
+                sp = ws_root.parent / shared
+                if sp.exists():
+                    ro_roots.append(sp)
+        raw_read_roots = env.get("AGY_BRIDGE_READ_ROOTS", "")
+        for item in raw_read_roots.split(os.pathsep):
+            cleaned = item.strip()
+            if cleaned:
+                ro_roots.append(Path(cleaned))
         check_target = target or cwd
-        if not _is_sensitive_host_path(check_target) and _is_under_any_root(check_target, ro_roots):
-            return _allow()
+        if _is_sensitive_host_path(check_target):
+            return _deny("reading sensitive host path is forbidden via bridge")
+        if ro_roots and _is_under_any_root(check_target, ro_roots):
+            return _auto_approve()
 
     # Forward everything else to Core localhost IPC /approve
     try:
@@ -370,8 +378,9 @@ def _evaluate_bridge_mode(
         payload,
         timeout=approval_timeout + 10.0,
     )
-    if status_code == 200 and resp.get("decision") == "allow":
-        return _allow()
+    decision = str(resp.get("decision") or "").strip().lower()
+    if status_code == 200 and decision in ("allow", "auto_approve"):
+        return _auto_approve() if decision == "auto_approve" else _allow()
     reason = str(resp.get("reason") or resp.get("error") or f"approval denied (http={status_code})")
     return _deny(reason)
 

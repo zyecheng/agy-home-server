@@ -27,6 +27,7 @@ from .core.missions import (
     load_mission,
 )
 from .core.scheduler import MissionScheduler
+from .ui.telegram import TelegramAdapter
 from .utils.agy_runner import AgyRunner
 
 log = logging.getLogger("agy-missions.cli")
@@ -285,7 +286,12 @@ def _cmd_serve(config: ServerConfig, _args: argparse.Namespace) -> int:
     store = MissionStore(config.db_path)
     runner = AgyRunner(config)
     scheduler = MissionScheduler(config, store, runner)
-    api = CoreApiServer(config, scheduler)
+    tg = TelegramAdapter(config, store, scheduler, runner)
+    api = CoreApiServer(
+        config,
+        scheduler,
+        approval_handler=tg.handle_approval_request if tg.telegram.configured else None,
+    )
 
     stop_event = threading.Event()
 
@@ -300,6 +306,7 @@ def _cmd_serve(config: ServerConfig, _args: argparse.Namespace) -> int:
     try:
         api.start()
         scheduler.start()
+        tg.start()
         _sd_notify("READY=1")
 
         watchdog_usec = int(os.environ.get("WATCHDOG_USEC", "0") or "0")
@@ -309,6 +316,7 @@ def _cmd_serve(config: ServerConfig, _args: argparse.Namespace) -> int:
                 _sd_notify("WATCHDOG=1")
     finally:
         _sd_notify("STOPPING=1")
+        tg.stop(wait=True)
         scheduler.stop(wait=True)
         api.stop()
         store.close()

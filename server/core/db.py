@@ -657,6 +657,42 @@ class MissionStore:
             assert row is not None
             return self._row_to_binding(row)
 
+    def get_binding_by_id(self, binding_id: int) -> LiaisonBinding | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM liaison_bindings WHERE id = ? AND active = 1 LIMIT 1",
+                (int(binding_id),),
+            ).fetchone()
+            return self._row_to_binding(row) if row else None
+
+    def get_binding_by_endpoint(
+        self,
+        *,
+        channel: str,
+        chat_id: str,
+        thread_id: int = 0,
+    ) -> LiaisonBinding | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM liaison_bindings "
+                "WHERE channel = ? AND chat_id = ? AND thread_id = ? AND active = 1 LIMIT 1",
+                (channel, str(chat_id), int(thread_id)),
+            ).fetchone()
+            return self._row_to_binding(row) if row else None
+
+    def list_active_bindings(self, *, channel: str | None = None) -> list[LiaisonBinding]:
+        with self._lock:
+            if channel:
+                rows = self._conn.execute(
+                    "SELECT * FROM liaison_bindings WHERE channel = ? AND active = 1 ORDER BY id ASC",
+                    (channel,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM liaison_bindings WHERE active = 1 ORDER BY id ASC"
+                ).fetchall()
+            return [self._row_to_binding(r) for r in rows]
+
     def get_binding_for_mission(self, mission_id: str) -> LiaisonBinding | None:
         with self._lock:
             row = self._conn.execute(
