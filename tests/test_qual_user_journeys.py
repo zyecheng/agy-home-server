@@ -3,7 +3,7 @@
 
 """Tier 3 Real User-Journey Qualification Suite (`RUN_QUAL_TESTS=1` on agy-staging).
 
-Validates the four core human workflows from docs/WORK_UNIT_DESIGN.md end-to-end with live `agy`:
+Validates the four core human workflows from docs/ARCHITECTURE.md end-to-end with live `agy`:
   1. Natural-language mission authoring (Mode 1) & retrospective audit (Mode 2) via `create-mission` skill
   2. Open-web discovery mission ("Mountain View Piano Lessons") + quiet-run behavior
   3. Delta-gated monitor ("AI Engineering Blog Monitor") with 0-LLM `check_due.py` + `workspace/` PR gate

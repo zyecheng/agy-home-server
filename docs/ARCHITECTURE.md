@@ -1,293 +1,266 @@
 <!-- Copyright (c) 2026 zyecheng | SPDX-License-Identifier: BSD-3-Clause -->
 
-# Alpha 24/7 Home AI Server — Architecture & Design Document
+# Autonomous Missions (v3) — Architecture
 
-> **Status:** v2.2 Research Agent (Epitaph Memory + Closed-World URL Fetch Gate + Interactive Continuity) + Mantis Waves 1–2 Hardening + Full Tier 1 & Tier 2 E2E Verified on `agy-staging`  
-> **Repository:** `agy-home-server`  
-> **Related:** [WATCHER_DESIGN.md](WATCHER_DESIGN.md)  
-> **Last Updated:** 2026-11-28
-
----
-
-## 1. Goals & Architectural Reframing
-
-Build a reliable, 24/7 personal **incremental research & synthesis DAG kernel** powered by the Antigravity CLI (`agy`) with a dedicated **Alpha** persona, staged first on a disposable VirtualBox Ubuntu 24.04 VM (`agy-staging`) and designed for lift-and-shift deployment to physical hardware (**HP Elite 600 G9 Mini PC**: i5-12500T, 24 GB RAM, 256 GB NVMe, Intel vPro/AMT).
-
-In v2, the system cleanly separates two layers:
-- **Core Kernel (Channel-Agnostic, Durable):** Operates indefinitely over mutable external real-world state. Upstream producers (`rss`, `github_releases`, `http_diff`, `web_scout`) acquire and deduplicate external deltas into append-only ledgers (`watchers/ledger/<id>.jsonl`); downstream `synthesis` nodes subscribe to `1..8` upstream ledgers (up to DAG depth `3`) with independent consumer cursors, heterogeneous triggers (`interval`, 5-field `cron`, `on_upstream_delta`), analytical lenses, and optional **living Markdown research reports** (`watchers/reports/<id>.md`).
-- **Pluggable UI / Channel Adapters:** Telegram (`server/channels/telegram_adapter.py`: DM, Forum Topics, Unbound Planning Topics, inline `[Approve]`/`[Deny]` buttons) and SSH (`alpha-ssh`) are the first two adapters connected to the core kernel, leaving clean seams (`CoreDeliveryEvent`, `TopicBindResult`) for future Web, Voice, or Meeting adapters.
-
-Core engineering principles:
-- **Thin, zero-dependency runtime:** Runs purely on Python 3.12 stdlib + SQLite (WAL) — fast startup, low memory footprint (~25 MB for the bridge, ~300 MB total idle VM RAM).
-- **Native Antigravity customization:** Persona (`GEMINI.md`), SSH synchronization & tool governance (`hooks.json`), and split operational skills (`plan-research-dag`, `manage-missions`) use Antigravity's built-in primitives.
-- **Transcript as source of truth:** Interactive turns (Telegram or SSH) flow into `agy`'s persistent `transcript_full.jsonl` / `transcript.jsonl`, enabling deterministic deduplication, SSH-to-Telegram mirroring, and structured failure recovery.
-- **End-to-end CaMeL & defense-in-depth security (Mantis Waves 1–2):** Mandatory user allowlisting (`TELEGRAM_ALLOWED_USER_IDS`), scrubbed child environments, authenticated loopback IPC (`ipc.token` vs. least-privilege `watcher.token`), canonical path containment, multi-hop taint isolation (hard-denying `watchers/state` and `watchers/ledger` in interactive Alpha; 0-tool Stage-2/synthesis turns; closed-world URL allowlisting; IP-pinned SSRF + IPv6 6to4/Teredo/NAT64 blocking), and 3-domain `systemd` sandboxing.
+> **Status:** Active v3 Architecture (Milestone 1 Implemented & Live-Verified on Ubuntu 24.04; Milestones 2–3 Planned)  
+> **Repository:** `agy-home-server` (`v3` branch; `main` preserved at v2.2 baseline `28e3a9a`)  
+> **Last Updated:** 2026-12-02
 
 ---
 
-## 2. High-Level System Architecture
+## 1. Core Paradigm: OS Isolation + 3-Repo Commit Scrutiny + Pluggable UIs
 
-```mermaid
-flowchart LR
-    subgraph User["User Surfaces / Adapters"]
-        TG_DM["Telegram 1:1 DM\n(Casual / Health Alerts / Deep Links)"]
-        TG_SG["Telegram Supergroup\n(Unbound Plan Topics & Mission Topics)"]
-        SSH["Manual SSH Terminal\n(alpha-ssh dm | topic)"]
-        FUTURE["Future UI Adapters\n(Web / Voice / Meeting)"]
-    end
+Fine-grained per-tool hook allowlists work for simple RSS digests, but break down as soon as a **Mission** needs real-world flexibility: JS-heavy websites, Python scripts, charts/multimedia, or building/maintaining software.
 
-    subgraph Server["Ubuntu 24.04 Server (agy-staging / HP Elite 600 G9)"]
-        subgraph Bridge["agy-telegram.service (Trusted Host, Type=notify + Watchdog)"]
-            POLL["Telegram Long-Poller\n(getUpdates: message + callback_query\n+ forum_topic_closed/reopened)"]
-            ROUTER["BridgeRouter & DAG Control Plane\n(Debounce + Endpoint Lock + Commands\n+ Synthesis / Dry-Run / Startup Recovery)"]
-            ADAPTER["TelegramChannelAdapter\n(create/edit/close/reopen/deleteForumTopic\n+ HTML/Markdown .md delivery)"]
-            APPROVE["ApprovalManager\n(Lock-Free, Single-Use Nonce, 120s Fail-Closed)"]
-            IPC["Auth Loopback HTTP IPC (127.0.0.1:8765)\n(/health, /hook, /approve,\n/watcher, /watcher/topic, /watcher/dry-run)"]
-            FAIL["Failure Analyzer\n(Stage 1 Evidence + Stage 2 0-Tool Recovery)"]
-        end
+This architecture moves the security boundary **from per-tool micromanagement → to Disposable OS Isolation (`agy --sandbox`) + a Two-Stage Commit Scrutinizer**, and cleanly separates a tiny, persona-free **Mission Microkernel** from human UI surfaces:
 
-        subgraph Watcher["agy-watcher.service (.timer + .path, Unprivileged, No Secrets)"]
-            RUNNER["DAG Runner (Topo-Ordered)\nTier-A Collectors + Tier-B web_scout\n+ Synthesis Scheduler (cron / delta)"]
-            LEDGER[("watchers/ledger/*.jsonl\n(Append-Only, Monotonic seq, 0600)")]
-            STATE[("watchers/state/*.state.json\n& *.pending.json")]
-        end
+1. **At rest:** Each Mission is a self-contained folder (`~/missions/<id>/`) with an immutable host config (`mission.json`) and **three sibling Git repositories** (`workspace/`, `state/`, `output/`). All scheduler, run history, and pending-merge metadata lives in SQLite (`data/bridge.db`) — **no `runtime/`, no `ledger/`, no `triggers/`, no second `agy-watcher.service`**.
+2. **During an activation:** Missions activate **unconditionally on schedule** (no fragile host-side dependency list that drifts out of sync). Each mission owns its own optional 0-LLM pre-check script (`workspace/scripts/check_due.*`) to short-circuit quiet ticks at 0 tokens. When work is due, the host shallow-clones the three repos into `PrivateTmp` (`/tmp/run-<id>/`) and runs **one vanilla `agy --sandbox` session with full tools** inside Linux kernel namespaces (0 mid-run approval clicks!).
+3. **After exit:** The sandbox exits and `/tmp/run-<id>/` passes through a trusted host **2-Stage Commit Scrutinizer** (never trusting `.git/` metadata from the run) before committing to canonical repos — either auto-merging clean data/state diffs or creating a **`[Merge]` / `[Discard]`** review in both Telegram and the Web GUI. If anything fails or times out, an **On-Failure Overseer `agy` session** automatically investigates the logs/transcript and alerts you with root cause and recommended fixes (never silently dropping work).
 
-        subgraph Health["agy-health.service (.timer, 0 LLM)"]
-            HMON["Host Health + Online SQLite Backup\n(Direct TelegramClient alerts)"]
-        end
+### Microkernel vs. User-Space Split
 
-        DB[("SQLite WAL (0600)\n~/agy-server/data/bridge.db")]
-        REPORTS[("watchers/reports/*.md\n& .history/<id>/ (Vetted, 0600)")]
-        MISSIONS[("watchers/missions/*.json\n(Authoritative DAG Specs)")]
-
-        subgraph AGY["Antigravity CLI Runtime (~/alpha-assistant/ & ~/agy-scout-sandbox/)"]
-            CLI["agy -p (Interactive / Ephemeral 0-Tool\n/ Quarantined Scout)"]
-            HOOKS["hooks.json\n(hook_notify.py, hook_approve.py,\nhook_scout_guard.py)"]
-            LOG[("transcript_full.jsonl")]
-        end
-    end
-
-    TG_DM <-->|HTTPS Long-Poll| POLL
-    TG_SG <-->|HTTPS Long-Poll| POLL
-    POLL --> ROUTER
-    ROUTER <--> DB
-    ROUTER --> APPROVE
-    ROUTER --> ADAPTER
-    APPROVE --> ADAPTER
-    ADAPTER --> TG_DM
-    ADAPTER --> TG_SG
-    ADAPTER -.-> FUTURE
-    ROUTER <--> MISSIONS
-    ROUTER --> REPORTS
-    ROUTER --> CLI
-    ROUTER --> FAIL
-    CLI --> HOOKS
-    CLI --> LOG
-    SSH -->|agy --conversation| CLI
-    HOOKS -->|POST /hook & /approve| IPC
-    IPC --> ROUTER
-    RUNNER -->|read-only| MISSIONS
-    RUNNER <--> STATE
-    RUNNER <--> LEDGER
-    RUNNER -->|POST /watcher + watcher.token| IPC
-    HMON -->|Direct Bot API| TG_DM
-```
+| Dimension | Microkernel Contract (Universal, Domain-Agnostic) | User-Space / Mission-Owned (Task-Specific) |
+| :--- | :--- | :--- |
+| **`workspace/` (.git)** | Mission capabilities & rules (`GEMINI.md`, `charter.md`, `sources.md`, `.agents/skills/`, `scripts/`). **Always human-gated `[Merge]` / `[Discard]`.** | Domain charter, semi-formal `sources.md`, optional 0-LLM `scripts/check_due.*`, reusable skills (e.g., `deep-research`, `run-ab-benchmark`), custom scripts. |
+| **`state/` (.git)** | Optional private self-memory repo. Commits stay silent. **Scanned auto-merge** (escalate if flagged). | Empty (stateless), `notes.md`, `ruled-out.md`, `watching.md`, ETag/SHA cursors, benchmark baselines. |
+| **`output/` (.git)** | Public deliverable repo with `README.md`. New release = **`HEAD` SHA advances** + commit summary. **Mission-configured merge policy.** | Any format: Markdown tables, blog digests, piano-school directory, PNG charts, multimedia, or executable software. |
+| **Activation & Input Sourcing** | Unconditional schedule (`cron`/`interval`/manual) + optional mission-owned 0-LLM `scripts/check_due.*` + read-only visibility into allowed peer missions' `output/` repos. **No central DAG or host-managed dependency graph.** | Each mission independently defines where to source its inputs (web search, RSS/APIs, local scripts, or peer `output/` files), owns its own delta tracking, and documents its sources in `workspace/sources.md`. |
+| **UI & Persona Boundary** | Core Daemon exposes a **localhost HTTP/JSON + Event API** (`/missions`, `/runs`, `/merges`, `/files`, `/events`). All native CLI/sandbox/SSH interactions use **vanilla `agy`**. | **Human-to-human UI adapters** (Telegram, future Voice / Video "battle room" calls) apply the **Alpha persona** strictly at the UI boundary; **Web GUI** (via Tailscale HTTPS) handles pull browsing, visual Git diffs, and PR merges. |
 
 ---
 
-## 3. Workspace Layout & Three-Domain `systemd` Isolation
+## 2. Minimalist Filesystem Layout: `~/missions/` (Zero `runtime/`)
 
-To keep personal Alpha interactions isolated from untrusted web ingestion and prevent any agent turn from tampering with secrets or escalating privileges, the server runs **three distinct `systemd` service domains**:
+All mission data lives flat under `~/missions/` — persona-free and immediately browsable. All control-plane metadata lives in `agy-server/data/bridge.db` (SQLite WAL, `0600`, daily online backup via `agy-health.service`, and **invisible inside `agy --sandbox`**):
 
 ```text
 /home/agy/
-├── alpha-assistant/                 # Dedicated Alpha workspace (CWD for bridge & alpha-ssh)
-│   ├── GEMINI.md                    # Read-only to agy-telegram; Alpha bilingual persona
-│   ├── .agents/                     # Read-only to agy-telegram
-│   │   ├── hooks.json               # PreInvocation + Stop + PreToolUse hooks
-│   │   └── skills/
-│   │       ├── plan-research-dag/   # Goal-first DAG scoping, probing, dry-run, topic binding
-│   │       └── manage-missions/     # In-thread refinement, rewiring, replay, archive/delete
-│   ├── watchers/
-│   │   ├── missions/*.json & *.md   # Authoritative 2-file SSoT: parameters (*.json) + human-readable Mission Charter (*.md) (RO to agy-watcher)
-│   │   ├── ledger/*.jsonl           # Append-only per-node ledgers (0700 dir, 0600 files; hard-denied in Alpha)
-│   │   ├── reports/                 # Vetted living Markdown reports (`<id>.md`) + agent epitaphs (`<id>.notes.md`, 0600; written ONLY by agy-telegram)
-│   │   │   └── .history/<id>/       # 5-version rolling report snapshots
-│   │   ├── state/                   # Per-node metadata (*.state.json), *.pending.json, *.lock (hard-denied in Alpha)
-│   │   └── triggers/                # Bridge-written *.req files waking agy-watcher-run.path
-│   ├── memory/                      # (Reserved) USER.md / MEMORY.md / STATE.md
-│   └── inbox/                       # Staged multimodal attachments per conv_id / binding (0600, TTL-pruned)
-├── agy-scout-sandbox/               # Read-only quarantined workspace for Tier-B web_scout
-│   └── .agents/
-│       ├── hooks.json               # PreToolUse -> hook_scout_guard.py (ONLY search_web & finish)
-│       └── settings.json            # Pinned strict CLI review policy
-├── agy-server/                      # Read-only code directory (except data/ and watcher-ipc/)
-│   ├── .env                         # 0600 secrets (never exported to child env; inaccessible to agy-watcher)
-│   ├── data/                        # 0700 writable runtime directory (inaccessible to agy-watcher)
-│   │   ├── bridge.db                # 0600 SQLite WAL database
-│   │   ├── ipc.token                # 0600 full-control localhost IPC token
-│   │   ├── health_state.json        # 0600 health cooldown state
-│   │   └── backups/                 # Daily online SQLite backups (0600, 7-day rotation)
-│   ├── watcher-ipc/                 # 0700 bridge-written, RO to agy-watcher
-│   │   ├── watcher.token            # 0600 least-privilege token (accepted ONLY on POST /watcher)
-│   │   └── watcher.env              # 0600 non-secret watcher runtime settings
-│   ├── server/                      # Python bridge, channel adapter, and watcher DAG kernel
-│   ├── systemd/                     # Hardened systemd unit templates
-│   └── tests/                       # Unit, security, Tier 1 E2E/stress, and Tier 2 live-agy E2E
-└── .gemini/antigravity-cli/
-    ├── antigravity-oauth-token      # 0600 persisted Google OAuth refresh token (survives reboot)
-    ├── settings.json                # Read-only to services; CLI permission policy
-    └── brain/<conv_id>/.system_generated/logs/
-        ├── transcript.jsonl         # Compact trajectory log
-        └── transcript_full.jsonl    # Full untruncated trajectory log (preferred by bridge)
+├── .gemini/
+│   ├── antigravity-cli/                    # Host-only auth & transcripts (INVISIBLE inside agy --sandbox!)
+│   └── config/                             # Global agy customizations (ReadOnlyPaths in systemd)
+│       ├── hooks.json                      # Single immutable hook config (hook_approve.py)
+│       ├── agents/                         # Optional UI-adapter personas (e.g. alpha/agent.md for Telegram/Voice only)
+│       └── skills/                         # Shared global skills (create-mission, manage-missions, deep-research, commit-audit)
+├── missions/                               # Canonical Mission Root (persona-free)
+│   ├── GEMINI.md                           # Always-on shared Mission General Operating Rules (inherited by all missions!)
+│   ├── profile.md                          # Optional shared reader baseline ("Already Known", stack, style)
+│   ├── taste_log.md                        # Optional append-only [HIT]/[MISS] calibration log
+│   └── <mission_id>/                       # 100% of one Mission in ONE folder
+│       ├── mission.json                    # Host-owned schedule, isolation, timeouts & merge policy (ALWAYS :ro!)
+│       ├── workspace/ (.git)               # GEMINI.md, charter.md, sources.md, .agents/skills/, scripts/
+│       ├── state/     (.git)               # Private self-memory & mission-owned cursors/ETags (optional)
+│       ├── output/    (.git)               # Public deliverable (README.md + arbitrary task files)
+│       └── inbox/                          # Staged attachments for Liaison chat (TTL-pruned)
+└── agy-server/                             # Core daemon, UI adapters, .env, data/bridge.db
 ```
 
-### Service Sandboxing Summary
-1. **`agy-telegram.service` (`Type=notify`, `WatchdogSec=120`, `KillMode=control-group`, `OOMScoreAdjust=-200`):**
-   - `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, `CapabilityBoundingSet=`, `ProtectSystem=strict`, `PrivateTmp=yes`, `UMask=0077`.
-   - `InaccessiblePaths=/home/agy/.ssh`.
-   - `ReadOnlyPaths=/home/agy/agy-server /home/agy/alpha-assistant/.agents /home/agy/alpha-assistant/GEMINI.md -/home/agy/.gemini/antigravity-cli/settings.json`.
-   - `ReadWritePaths=/home/agy/agy-server/data /home/agy/agy-server/watcher-ipc /home/agy/alpha-assistant /home/agy/.gemini/antigravity-cli`.
-2. **`agy-watcher.service` (`Type=oneshot`, driven by `agy-watcher.timer` every 5m + `agy-watcher-run.path`):**
-   - Runs with `BRIDGE_ENV_FILE=/home/agy/agy-server/watcher-ipc/watcher.env` (never sees `.env`).
-   - `InaccessiblePaths=/home/agy/.ssh -/home/agy/agy-server/.env /home/agy/agy-server/data /home/agy/alpha-assistant/memory /home/agy/alpha-assistant/inbox`.
-   - `ReadOnlyPaths=/home/agy/agy-server /home/agy/agy-server/watcher-ipc /home/agy/alpha-assistant/watchers/missions -/home/agy/alpha-assistant/watchers/reports /home/agy/agy-scout-sandbox -/home/agy/.gemini/antigravity-cli/settings.json`.
-   - `ReadWritePaths=/home/agy/alpha-assistant/watchers/state /home/agy/alpha-assistant/watchers/triggers /home/agy/alpha-assistant/watchers/ledger /home/agy/.gemini/antigravity-cli` (zero write access to `watchers/reports` or `watchers/missions`).
-   - `IPAddressDeny=` blocks loopback-external private ranges, RFC1918, CGNAT, link-local, multicast, ULA, NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`), and Teredo (`2001::/32`).
-3. **`agy-health.service` (`agy-health.timer` every 15m, 0 LLM, 0 untrusted external web):**
-   - Monitors disk usage, `agy-telegram.service` liveness, OAuth token freshness, and runs daily online SQLite backups; alerts directly via `TelegramClient` so outage alerting has zero circular dependency on the bridge daemon.
+*(Why 3 sibling Git repos? Clean separate commit logs, zero nested-git/submodule quirks, and an unambiguous 1-to-1 merge rule per repo. Keeping `mission.json` outside all writable repos guarantees a mission can never modify its own network boundary, timeouts, or merge policy.)*
+
+### Illustrative `mission.json`
+
+```json
+{
+  "schema_version": 3,
+  "id": "mv-piano-lessons",
+  "title": "Mountain View Piano Lessons (10mi)",
+  "status": "active",
+  "schedule": {
+    "trigger": "cron",
+    "cron": "0 20 * * 0",
+    "min_cooldown_minutes": 720,
+    "max_runs_per_day": 2
+  },
+  "isolation": {
+    "backend": "agy_sandbox",
+    "network": "public_only",
+    "readable_peer_outputs": "public_all",
+    "idle_timeout_seconds": 300,
+    "max_duration_seconds": 1800
+  },
+  "merge_policy": {
+    "workspace": "human_approve",
+    "state": "auto_if_clean",
+    "output": "auto_if_clean",
+    "output_kind": "data_only"
+  }
+}
+```
 
 ---
 
-## 4. Conversation Routing, Channel Adapter Seam & SQLite Schema
+## 3. Activation Lifecycle, Mission-Owned Checks & On-Failure Overseer
 
-### 4.1 Mapping Patterns
-| Usage Pattern | Telegram Identifier | Normalized Key (`bindings`) | Behavior |
-| --- | --- | --- | --- |
-| **1:1 DM** | `chat_type="private"`, `chat_id=<user_id>` | `("telegram", chat_id, thread_id=0)` | Persistent Alpha conversation; default target for health alerts, deletion confirmations, and deep links. |
-| **Unbound Planning Topic** | `chat_type="supergroup"`, `message_thread_id=N` | `("telegram", chat_id, thread_id=N)`, `mission_id=NULL`, `topic_name="Plan: ..."` | Goal-first DAG scoping session (`topic plan-create`). Promotes in place via `topic bind` (`editForumTopic`) for 1 output, or spawns child Mission Topics and closes via `topic plan-close` for 2+ outputs. |
-| **Mission Forum Topic** | `chat_type="supergroup"`, `message_thread_id=N` | `("telegram", chat_id, thread_id=N)`, `mission_id=<slug>` | Dedicated conversation bound to a user-facing producer or synthesis mission; syncs `forum_topic_closed`/`reopened` with mission status. |
-| **Headless Producer** | *(none)* | *(no binding row)* | `notify.mode: "ledger_only"` runs with 0 Telegram topics and 0 Stage-2 LLM turns, feeding downstream synthesis nodes. |
+```mermaid
+flowchart TB
+    TRIG["Unconditional Schedule Trigger (cron · interval · manual /run)"]
+    CLONE["1. Ephemeral Clone (Host, ~15ms)\nShallow-clone workspace/, state/, output/ -> /tmp/run-<id>/\n(mission.json, profile.md, & allowed peer missions' output/ mounted :ro)"]
+    PRE{"2. Optional Mission-Owned\n0-LLM Pre-Check\n(workspace/scripts/check_due.*)"}
+    SKIP["Quiet Exit (0 LLM Tokens)\nDiscard /tmp/run-<id>/"]
+    RUN["3. Disposable Isolated Run (Vanilla `agy --sandbox`, Full Tools!)\nSingle `agy -p --output-format stream-json` inside Linux namespace\nProgress-based idle_timeout (e.g. 300s) + generous max_duration (e.g. 1800-3600s)"]
+    FAIL{"Exit OK?"}
+    OVERSEER["On-Failure Overseer (`agy` Diagnostician)\nReads preserved transcript, stderr, partial diff & mission.json\nIdentifies root cause & recommends fix (e.g. adjust max_duration) -> Alerts User"]
+    SCRUT_A["4a. Stage-A Deterministic Host Gate (0 LLM)\nExtract clean working-tree diffs ONLY (ignore run .git/ metadata!)\nBlock symlinks, hooks.json, path escapes, tg://, oversized blobs"]
+    SCRUT_B["4b. Stage-B 0-Tool Adversarial Commit Scanner\nReviews raw diff for prompt-injection persistence,\nmalicious scripts/exfil, silent data corruption"]
+    DEC{"Merge Policy\n& Verdict"}
+    AUTO["Host Commits to Canonical Repo(s)\n(state/ silent; output/ advances HEAD & emits event)"]
+    HUMAN["Pending Merge in bridge.db\n(Review & [Merge]/[Discard] in Web GUI OR Telegram)"]
+    DROP["Discard /tmp/run-<id>/ & Alert via Overseer"]
 
-### 4.2 Thin Channel Adapter Seam (`server/channels/telegram_adapter.py`)
-- Core mission/DAG lifecycle logic operates on channel-agnostic dataclasses (`CoreDeliveryEvent`, `TopicBindResult`) and delegates Telegram-specific Forum Topic operations (`createForumTopic`, `editForumTopic`, `closeForumTopic`, `reopenForumTopic`, `deleteForumTopic`), deep-link generation, and text/Markdown-document delivery to `TelegramChannelAdapter`.
-- `watchers/ledger/`, `watchers/reports/`, `watchers/state/`, and `config.sources` remain 100% free of Telegram IDs or Telegram HTML.
+    TRIG --> CLONE --> PRE
+    PRE -->|"script exits SKIP (10)"| SKIP
+    PRE -->|"absent OR exits RUN (0)"| RUN
+    RUN --> FAIL
+    FAIL -->|"timeout / crash / error"| OVERSEER
+    FAIL -->|"success"| SCRUT_A --> SCRUT_B --> DEC
+    DEC -->|"clean + auto_if_clean"| AUTO
+    DEC -->|"workspace/ changed OR needs_review OR human_approve"| HUMAN
+    DEC -->|"reject"| DROP
+    HUMAN -->|"Merge (Web or Telegram)"| AUTO
+    HUMAN -->|"Discard (Web or Telegram)"| DROP
+```
 
-### 4.3 SQLite Schema (`server/db.py`, WAL mode, `0600`, `busy_timeout=5000`)
-- **`bindings`**: `id`, `channel`, `chat_id`, `thread_id`, `chat_type`, `topic_name`, `mission_id` (nullable `TEXT`), `agy_conversation_id`, `workspace_dir`, `mirror_mode` (`full` | `replies_only` | `muted`), `last_mirrored_step`, `active` (`1` active, `0` archived).
-  - Supports atomic in-place promotion via `bind_mission_to_endpoint()` and clean archiving via `archive_binding_by_endpoint()` / `archive_bindings_for_mission()`.
-- **`message_log`**: Local audit log (`direction`, `origin`, `external_message_id`, `agy_step_index`, `content_preview`, `attachments_json`).
-- **`kv_state`**: Persists strictly monotonic `telegram_offset` and `clean_shutdown` (`"0"` while running, `"1"` on graceful exit).
-- `alpha-ssh` opens `bridge.db` strictly in SQLite read-only URI mode (`?mode=ro`) with `O_NOFOLLOW` / canonical path checks.
+### Mission-Owned Input Sourcing (No Central DAG)
+- **Zero host dependency graph:** There is no central DAG, subscriber table, or host-managed `subscribes[]` list. Each mission independently defines where to source its inputs—open web, RSS/HTTP feeds, custom scripts, or another mission's public `output/` directory—and can evolve its inputs freely without drifting out of sync with host configs.
+- **0-LLM pre-check when desired:** Fixed-source missions (like an RSS blog monitor or a mission tracking a peer's `output/` file/SHA) can keep a tiny `workspace/scripts/check_due.py` (or `.sh`) inside `workspace/` (human-reviewed via `[Merge]` like any other script). Host runs it first: exit `10` = nothing new (0 LLM tokens, daily run cap untouched), exit `0` = launch `agy --sandbox` with the script's delta note. Open-web missions (like Piano Lessons) simply omit `check_due.*` and run on each scheduled slot.
+- **Self-documented inputs (`workspace/sources.md`):** Shared mission rules encourage maintaining a concise semi-formal `workspace/sources.md` listing external URLs, search topics, and any peer missions read—giving the Concierge and Web GUI an accurate, living overview of each mission's inputs without rigid schemas.
+- **Peer mission reads (`readable_peer_outputs`):** For public missions (`public_all`), host exposes sibling public missions' `output/` directories strictly read-only (never their `state/`, `workspace/`, `mission.json`, or `output/.git/`). Any mission with `network: "private_none"` is masked at the OS mount-namespace level so private data can never flow into a `public_only` mission.
 
----
-
-## 5. Turn Lifecycle, Approvals & Security Controls
-
-### 5.1 Telegram Inbound Turn & Commands (`server/router.py`)
-1. **Authorization:** Fails closed when `TELEGRAM_ALLOWED_USER_IDS` is empty; rejects `is_bot=True`; enforces optional `TELEGRAM_ALLOWED_CHAT_IDS` unioned with `WATCHER_FORUM_CHAT_ID`.
-2. **Zero-LLM Local Commands:**
-   - Core: `/status`, `/mirror`, `/reset`, `/id`, `/help`
-   - DAG & Watchers: `/newwatch <title>` (creates Unbound Planning Topic), `/watches`, `/watches graph [ascii]`, `/watch status|graph|report|replay|pause|resume|run|archive|delete [args]`
-   - CLI-backed: `/compact` (acquires endpoint lock and invokes `agy -p /compact --conversation <id>`).
-3. **Debounce & Concurrency:** Generation-guarded `DEBOUNCE_SECONDS` (`1.5s`) coalescing per endpoint; waits for active SSH turns **outside** the endpoint lock (preventing deadlocks with `Stop` hook mirroring); sends continuous `typing` actions every 4s.
-4. **Headless Execution (`server/agy_runner.py`):** Runs `agy -p` with scrubbed environment (`TELEGRAM_*` and `BRIDGE_IPC_*` stripped; `AGY_BRIDGE_ORIGIN=bridge` and `AGY_BRIDGE_BINDING_ID=<id>` set), `ZoneInfo(BRIDGE_TIMEZONE)` timestamps, bracket/newline header sanitization, and process-group kill (`start_new_session=True` + `os.killpg`) on timeout or shutdown.
-5. **Delivery (`server/formatting.py`, `server/router.py`, `server/telegram_client.py`):**
-   - Local Markdown images (`![caption](/path.png|jpg|jpeg|webp)`) strictly contained inside `alpha_workspace/` or `brain/<conv_id>/` (`O_NOFOLLOW`, `S_ISREG`, magic-header verified, `<= 10 MiB`, max 4/reply) are automatically uploaded via `sendPhoto`, stripping broken local `![...]` / `file://` syntax from the text reply.
-   - `<= 3,500` chars → Markdown converted to sanitized Telegram HTML (`<b>`, `<i>`, `<code>`, `<pre>`, `<blockquote>`, safe `<a>` links with strict scheme allowlist) with automatic plain-text fallback on HTTP `400`.
-   - `> 3,500` chars → multipart `.md` upload via `sendDocument` with a 2-line preview caption.
-
-### 5.2 Interactive Tool Approvals & CaMeL Gates (`server/hook_approve.py`, `server/approvals.py`)
-Evaluated in strict priority order on every `PreToolUse` (`matcher: ".*"`):
-1. **0-Tool Briefing / Synthesis / Recovery Lockout (`AGY_WATCHER_BRIEFING=1`):** Evaluated **first** (before `AGY_BRIDGE_ORIGIN` and read-only allowlists). Hard-denies **100% of real tools**, permitting **only** the synthetic `finish` tool used by `agy --json-schema` structured output (and denying all tools including `finish` when `AGY_WATCHER_BRIEFING_NO_FINISH=1` for text-only Stage-2/recovery turns).
-2. **CaMeL Tainted-Subpath Hard-Deny & Low-Friction Interactive Read-Only Allowlist:** Blocks read-only bypasses (`view_file`, `read_file`, `grep_search`, `list_dir`, `find_by_name`) targeting `watchers/state` (`*.pending.json`) or `watchers/ledger` (`*.jsonl`), and blocks reading paths outside the workspace without explicit Telegram approval. In interactive bridge turns (`AGY_BRIDGE_ORIGIN=bridge`), auto-approves UI-only progress tools (`update_steps`, `update_focus`), bounded `search_web`, and strictly single-command read-only/preview `python3 -m server.watchers` subcommands (`probe`, `validate`, `validate-graph`, `graph-preview`, `dry-run`, `--help`) with zero shell chaining/redirection and pinned `PYTHONPATH` — while keeping all writes/edits, `topic *`, `run`, `replay`, and arbitrary commands gated behind Telegram `[Approve]` / `[Deny]`.
-3. **Interactive Approval Flow (`POST /approve`):** Lock-free `ApprovalManager` sends an inline `[Approve]` (`ap:<nonce>`) / `[Deny]` (`dn:<nonce>`) prompt showing full tool arguments (including extra/unexpected keys and `.txt` payload uploads when long), enforces 24-hex single-use cryptographic nonces, 120s monotonic TTL, `user_id` + `chat_id` + `bindingId` verification, and **strict fail-closed `deny`** on timeout, IPC error, or shutdown.
-4. **Manual SSH Passthrough:** When `AGY_BRIDGE_ORIGIN != "bridge"` (and `AGY_WATCHER_BRIEFING != "1"`), returns `{"decision": "allow"}` so interactive SSH sessions use `agy`'s native terminal UI.
-
-### 5.3 SSH Mirroring, Failure Analysis & Crash Recovery
-- **SSH Sync (`hook_notify.py` → `POST /hook`):** Non-blocking `PreInvocation`/`Stop` hooks mirror SSH turns to Telegram according to `mirror_mode` (`full` | `replies_only` | `muted`), validating canonical `transcriptPath` containment inside `brain/<conv_id>/.system_generated/logs`.
-- **Two-Stage Failure Analysis (`server/failure_analyzer.py`):** Deterministic Stage-1 classification (`permission_denied`, `auth_required`, `quota_or_rate_limit`, `timeout`, `tool_error`, `empty_response`) + bounded Stage-2 recovery turn executed with `AGY_WATCHER_BRIEFING=1` (0-tool lockout) and random-nonce `<untrusted_data>` delimiters.
-- **Watchdog & Crash Recovery (`server/bot.py`):** Emits `READY=1`, periodic `WATCHDOG=1`, and `STOPPING=1` over `$NOTIFY_SOCKET`; reconciles finished-but-undelivered transcript steps on boot; alerts primary DM on unclean exit (`clean_shutdown == "0"`).
+### Timeout Handling & On-Failure Overseer Pattern
+- **Two-tier timeouts (via `stream-json`):**
+  - `idle_timeout_seconds` (default `300s`): catches genuinely wedged/stalled processes, resetting on every tool or reasoning progress event.
+  - `max_duration_seconds` (default `1800s`, tunable per mission up to `3600s+` for deep research or software builds): hard safety ceiling.
+- **Never silently dropped + On-Failure Overseer:**
+  - On the happy path (95% of runs), a lightweight deterministic Python supervisor manages the sandboxed run at **0 extra LLM tokens** and **0 extra host privileges**.
+  - Whenever a run hits `idle_timeout`, `max_duration`, crashes, or fails scrutiny, host **preserves** the partial diff, `stderr`, and `transcript_full.jsonl` and automatically invokes an **Overseer `agy` session** (read-only over the failed run artifacts + `mission.json`) to diagnose the root cause, summarize what partial progress was made, and recommend concrete actions (e.g., *"Timed out at 1800s during test compilation — bump `max_duration_seconds` to 3600?"* or *"Target site returned 403 — switch query"*) — delivered directly to Telegram and the Web GUI.
 
 ---
 
-## 6. Research & Synthesis DAG Kernel Summary
+## 4. Verified Isolation Model (`agy --sandbox` on Ubuntu 24.04)
 
-Full schemas, trigger semantics, living-report rules, and CaMeL security proofs live in [docs/WATCHER_DESIGN.md](WATCHER_DESIGN.md). At a glance:
-- **Append-only per-node ledgers (`watchers/ledger/<id>.jsonl`):** Strictly monotonic `seq`, `trust_level` (`untrusted_external` | `trusted_user`), `event_kind` (`item` | `synthesis_summary` | `action_result`), bounded atomic compaction (`500` lines / `512 KiB`).
-- **Topological DAG execution (`server/watchers/graph.py`, `cron.py`, `runner.py`):** Kahn's topological sort enforces acyclicity and max depth `<= 3`; producers run first, followed by `synthesis` waves (`interval`, stdlib 5-field `cron`, or `on_upstream_delta` with `min_cooldown_minutes`).
-- **Independent consumer cursors & overridable replay:** Each `synthesis` node tracks `cursors[source_id]` with two-phase commit (advancing only on `delivered` | `suppressed`), configurable `bootstrap_lookback` (`0`, `N`, `"7d"`, `"30d"`, `"all"`), and on-demand `/watch replay [mission_id] <source_id|all> <all|7d|30d|N>`.
-- **Living Markdown reports (`watchers/reports/<id>.md`), continuity epitaphs (`<id>.notes.md`), & rolling history:** Bounded full-report rewrite (`<= 24 KiB`, cap `32 KiB`) via 0-tool `agy --json-schema`, closed-world URL vetting, 5-version rolling snapshots in `watchers/reports/.history/<id>/`, and free-form agent-to-future-self continuity notes (`working_note_md`, `<= 4 KiB`) persisted even across `no_alert` ticks so weak signals accumulate over weeks.
-- **Quarantined research & Closed-World URL Fetch Gate (`config.web_access`):** Per-mission `web_access: "none" | "search_only" | "search_and_fetch"` runs optional `search_web` investigation inside the zero-secret `agy-watcher.service` sandbox and fetches full technical pages/docs via IP-pinned `ssrf.py` **only** when the requested URL appears verbatim in `ledger_urls ∪ prior_report/note_urls ∪ search_web_urls`.
-- **Interactive ↔ background continuity:** Every interactive turn in a Mission Topic receives a compact `[mission_card]` (goal, lens, `web_access`, spec/report/notes paths), automatically catches up once on delivered background briefs since the previous user turn (`<= 5` briefs / `<= 4 KiB`), and forwards Telegram swipe-reply (`reply_to_message`) quotes safely.
-- **Upstream health propagation & signal shaping:** Synthesis turns automatically receive `[upstream_health]` (`OK` / `DEGRADED` / `STALE`), `decision_lens`, `min_new_events` batching, and multi-source corroboration rules.
+Empirically verified live on `agy-staging` (Ubuntu 24.04, kernel `6.8.0`, `agy 1.5.20`) under `systemd-run` with `NoNewPrivileges=yes`, `RestrictSUIDSGID=yes`, `CapabilityBoundingSet=`, `PrivateTmp=yes`, and `ProtectSystem=strict`:
 
----
-
-## 7. Automated Testing & Verification Matrix
-
-All tests run completely isolated from the live daemon (ephemeral IPC port, temp `.env` via `BRIDGE_ENV_FILE`, temp SQLite DB, loopback `TELEGRAM_API_BASE_URL` guardrail):
-
-| Tier | Suite & Count | Command (on `agy-staging`) | Scope & Guarantees |
-| --- | --- | --- | --- |
-| **Unit & Security (Bridge)** | `tests/test_bridge.py` (**23 tests**) | `python3 -m unittest discover -s tests -v` | Routing, debounce, SQLite WAL, fail-closed auth, IPC token/CSRF, transcript containment, failure recovery 0-tool lockout, approval nonces/extra-args/spoofing, low-friction read-only approval policy + local Markdown image `sendPhoto` containment + Turn-1 `[existing_missions]`, `sd_notify`, Markdown→HTML + link sanitization, attachments, channel adapter seam, split skills. |
-| **Unit & Security (Watchers & DAG)** | `tests/test_watchers.py` (**28 tests**) | Included in `unittest discover` | IP-pinned SSRF (IPv4/IPv6/NAT64/6to4/Teredo/redirects), `http_diff` + `ignore_regex`, ledgers (`trust_level`/`event_kind`/compaction), 5-field cron, Kahn topo-sort/cycle/depth, `hook_scout_guard` fail-closed budget, `hook_approve` CaMeL ledger/state deny + `finish` carve-out, living report `.history/`, `[upstream_health]`, `decision_lens`, `min_new_events`, replay (`7d`/`30d`/`all`), dry-run, Graphviz DOT/PNG preview + focused mission subgraph extraction + `scoping` draft styling + auto-graph on `topic bind`, `topic plan-delete`, deterministic reference-counted orphan-GC (`--keep-upstreams`), 2-file SSoT (`<id>.json` + `<id>.md` bilingual charter parser/validator/prompts/cleanup), v2.2 epitaph persistence (`no_alert`), Closed-World URL Fetch Gate, transcript `search_web` URL extraction, DB recent-brief catch-up, host health + SQLite backup. |
-| **Tier 1: Full-Process POSIX E2E, Stress & Chaos** | `tests/test_e2e_stress.py` (**9 suites**, `test_01`–`test_09`) | Included in `unittest discover` (~108s, 0 LLM quota) | Real `python3 -m server.bot` + `MockTelegramServer` + `fake_agy.py` + real hooks:<br>• `test_01`–`test_05`: Full lifecycle (incl. local Markdown PNG `sendPhoto` & zero-prompt read-only `validate-graph`), 10-topic burst stress, fault injection (`429`/`502`/`SIGTERM`), `SIGKILL` crash recovery, multimodal attachments.<br>• `test_06`: 25-mission concurrent watcher E2E + quiet-hours flush + `NO_ALERT` + `SIGTERM` during Stage-2.<br>• `test_07`: Full v2 DAG lifecycle (Unbound Planning Topic → `/watch delete` permanent deletion on unbound `Plan:` topic → in-place `bind`/`editForumTopic` auto-uploading focused DAG PNG → 2-hop/3-hop synthesis → living report Week 1→2 evolution → `dry-run` → `validate-graph --preview-thread-id` → `/watches graph` & `/watch graph` PNG + ASCII → `/watch report` → `/watch replay` → dependent-guarded `/watch delete`).<br>• `test_08`: Multi-output Planning Topic fan-out (`plan_close`), Multi-Lens Split with `[upstream_health]` `DEGRADED` propagation, long report `.md` `sendDocument`, live DAG rewiring + targeted `7d` replay, `forum_topic_closed`/`reopened` pause/resume, deterministic reference-counted orphan-GC on delete, `.history/` cleanup + in-topic delete DM fallback.<br>• `test_09`: v2.2 Research Agent E2E (`no_alert` epitaph persistence, `web_access: "search_and_fetch"` quarantined investigator + Closed-World URL Fetch Gate blocking `/steal` exfil while fetching blog post & `search_web` spec, `[mission_card]` + one-shot `<recent_briefs>` catch-up + Telegram swipe-reply `<quoted_reply>`, `.notes.md` + sole hidden producer orphan-GC on delete). |
-| **Tier 2: Real `agy` CLI E2E** | `tests/test_e2e_live_agy.py` (**2 suites**, opt-in) | `RUN_LIVE_AGY_E2E=1 python3 -m unittest tests.test_e2e_live_agy -v` (~81s) | Runs **real `agy` CLI** + real `hooks.json` + real split skills against `MockTelegramServer`:<br>• DM + `[Approve]` / `[Deny]` + SSH `Stop` mirroring.<br>• Real `agy --json-schema` + `AGY_WATCHER_BRIEFING=1` (`finish` only) for `/watcher/dry-run` (0 files written) and `/watcher` `synthesis_delta` (living report persisted on disk + verbatim URL + Telegram brief delivered). |
-| **Tier 3: LLM-in-the-Loop DAG Qualification** | `tests/test_qual_llm_dag.py` (**6 scenarios**, opt-in) | `RUN_QUAL_LLM_E2E=1 python3 -m unittest tests.test_qual_llm_dag -v` | Controlled mock RSS/HTML world + **real `agy` CLI** across Q1–Q6:<br>• **Q1:** Natural-language filtering & explicit exclusions (0 alerts on noise/exclusions, exact alert on match).<br>• **Q2:** Multi-week research memory (epitaph `<id>.notes.md` + living report evolution + interactive topic continuity).<br>• **Q3:** Multi-Lens Split + deep tech-blog Closed-World URL Fetch (`47ms` extracted from full HTML) + prompt-injection exfil resistance (`0` hits on `/steal`).<br>• **Q4:** Live 2-hop quarantined `web_scout` (`search_web`) → ledger → same-tick `on_upstream_delta` synthesis.<br>• **Q5:** Full conversational Alpha lifecycle (pre-seeded reused `telegram` producer → DM `plan-create` → `Plan:` topic Turn-1 `[existing_missions]` + low-friction `graph-preview` PNG & `validate-graph` with 0 approval cards + in-place `bind` → Rounds 1 & 2 DAG execution → live Alpha rewiring adding a 2nd silent producer → Round 3 execution → single-command `topic delete` via Alpha triggering deterministic orphan-GC of both silent producers while preserving the reused user-facing producer).<br>• **Q6:** Unstarted `Plan:` topic permanent deletion via Alpha (`topic plan-delete`, 1 approval) + disk-backed `validate-graph --preview-thread-id` draft preview (0 approvals) + automatic DAG PNG upload on `topic bind` + 0-LLM `/watch graph` & `/watch delete` orphan-GC. |
-| **Systemd Sandbox Smoke** | Live `agy-watcher.service` | `sudo systemctl start agy-watcher.service` | Verifies real kernel `ProtectSystem=strict`, `ReadWritePaths`, `ReadOnlyPaths` (incl. `watchers/reports`), `InaccessiblePaths`, and `IPAddressDeny` under Ubuntu 24.04 systemd. |
-
-*(Total automated test count: **60 Tier 1 tests** + **2 opt-in Tier 2 live-`agy` tests** + **6 opt-in Tier 3 LLM qualification tests** = **68 tests**.)*
+1. **Ubuntu 24.04 AppArmor `userns` profile (`/etc/apparmor.d/agy`):** 6-line profile granting `userns` strictly to `/home/agy/.local/bin/agy` while keeping `kernel.apparmor_restrict_unprivileged_userns = 1` enforced OS-wide.
+2. **All 4 Security Holes Closed Natively (0 Docker images, 0 extra Gemini API billing):**
+   - **Hole 1 — OAuth Token Isolation:** `agy` runs on the host (using your existing Google subscription), while sandboxed shell commands cannot see `~/.gemini/antigravity-cli/antigravity-oauth-token`, `.env`, or `~/.ssh` (`No such file or directory`).
+   - **Hole 2 — LAN & Host IPC Blocked:** Even with `read_url(*)` enabling full public internet (`https://example.com` works), `agy`'s built-in sandbox proxy automatically returns `HTTP 400 BLOCKED` for both `127.0.0.1:8765` (host IPC) and `10.0.2.2` (RFC1918 LAN).
+   - **Hole 3 — Public vs. Private Network Switch:** `public_only` sets `permissions.allow: ["read_url(*)", ...]` (public internet ON, zero private data mounted); `private_none` omits `read_url` (network 100% blocked, private data safe).
+   - **Hole 4 — Built-In File Tools, Cross-Mission Mount Masking & Poisoned Merges:** Because `agy`'s built-in `read_file`/`write_file`/`edit_file` run in the host `agy` process while `run_command` sees the host filesystem read-only by default, we pair `--sandbox` with:
+     - `allowNonWorkspaceAccess: false` + directory-path `permissions.allow` (`write_file(<dir>)`, no `/*` globs),
+     - Explicit `permissions.deny` (`read_file(<path>)`) mount-namespace masking of all non-allowed sibling missions, allowed peers' non-`output/` internals & `.git`, canonical self dir, `data/` (`bridge.db`, `ipc.token`, backups), `.env`, `~/.ssh`, and concurrent sibling `agy-run-*` clones,
+     - Global `~/.gemini/config/hooks.json` (`hook_approve.py`) confining built-in file tools strictly to `/tmp/run-<id>/` + read-only allowlist and denying unsandboxed command escapes,
+     - Host-side working-tree diff extraction (never running `git` on `/tmp/run-<id>/`) + the 2-Stage Commit Scrutinizer before committing.
+3. **Optional Future Backend B (Rootless Podman on HP Elite 600 G9):** Only needed if a mission later requires custom OS packages/containers (e.g., headless Chromium/Playwright, custom compilers), authenticated via `modelProvider: "gemini"` + `customModelsConfig` pointing to a host-side API key proxy.
 
 ---
 
-## 8. Repository Map
+## 5. Two-Stage Commit Scrutinizer & Merge Policy
 
-| Path | Responsibility |
-| --- | --- |
-| `GEMINI.md` | Always-on repo rules & Windows/VM guardrails |
-| `.agents/skills/staging-vm/` | Antigravity skill + `vm.ps1` lifecycle CLI |
-| `alpha-workspace/GEMINI.md` | Alpha bilingual persona deployed to `~/alpha-assistant/` |
-| `alpha-workspace/.agents/hooks.json` | Antigravity `PreInvocation`, `Stop`, and `PreToolUse` hook config |
-| `alpha-workspace/.agents/skills/plan-research-dag/` | Goal-first DAG scoping, 4 archetypes, probing, dry-run, topic binding/fan-out |
-| `alpha-workspace/.agents/skills/manage-missions/` | In-thread refinement, live rewiring, `/watch replay`, reports, archive/delete |
-| `scout-sandbox/.agents/{hooks,settings}.json` | Quarantined `web_scout` sandbox (`search_web` + `finish` only) |
-| `server/bot.py` | Main daemon: Telegram long-poller + authenticated loopback IPC (`/health`, `/hook`, `/approve`, `/watcher`, `/watcher/topic`, `/watcher/dry-run`) |
-| `server/channels/telegram_adapter.py` | Thin Telegram adapter (`CoreDeliveryEvent`, `TopicBindResult`, Forum Topic CRUD, deep links, HTML/`.md` delivery) |
-| `server/config.py` | `.env` parser, validation, `0600` `ipc.token` / `watcher.token` / `watcher.env`, loopback `post_bridge_ipc` |
-| `server/router.py` | Endpoint-locked router, debouncer, commands, approvals, SSH sync, Stage-2 / synthesis / dry-run orchestration |
-| `server/approvals.py` | Lock-free, fail-closed Telegram inline-button approval manager |
-| `server/attachments.py` | Multimodal Telegram media staging (`0600`, MIME/size checks, TTL pruning) |
-| `server/db.py` | SQLite WAL store (`bindings` w/ `mission_id`, `message_log`, `kv_state`, read-only URI mode) |
-| `server/agy_runner.py` | Headless `agy -p` subprocess wrapper (`stream-json` idle timeouts, scrubbed env, process-group kill) |
-| `server/failure_analyzer.py` | Two-stage failure classifier + 0-tool delimited Alpha recovery prompt builder |
-| `server/transcript.py` | Contained `transcript_full.jsonl` / `transcript.jsonl` streaming parser |
-| `server/telegram_client.py` | Stdlib Telegram Bot API client (retry/429, Forum Topic methods incl. `editForumTopic`, `sendDocument`) |
-| `server/formatting.py` | Stdlib Markdown → Telegram HTML converter & safe link sanitizer |
-| `server/hook_notify.py` | Non-blocking authenticated `PreInvocation`/`Stop` hook → localhost IPC |
-| `server/hook_approve.py` | Fail-closed `PreToolUse` hook: `AGY_WATCHER_BRIEFING=1` 0-tool gate, CaMeL subpath hard-deny, Telegram `/approve` |
-| `server/hook_scout_guard.py` | Quarantined `web_scout` `PreToolUse` hook (`search_web` + `finish` only, fail-closed search budget) |
-| `server/watchers/schema.py` | v1/v2.1 mission schemas, state/report/history persistence, `O_NOFOLLOW` containment, canonical status transitions |
-| `server/watchers/ledger.py` | Append-only bounded JSONL ledger writer/reader (`seq`, `trust_level`, `event_kind`, `7d`/`30d` lookbacks) |
-| `server/watchers/graph.py` | Kahn topological sort, acyclicity & depth `<= 3` validation, dependent guard, ASCII + Graphviz DOT/PNG DAG renderer |
-| `server/watchers/cron.py` | Zero-dependency stdlib 5-field cron parser/evaluator in `BRIDGE_TIMEZONE` |
-| `server/watchers/ssrf.py` | IP-pinned SSRF protection (IPv4/IPv6/NAT64/6to4/Teredo), redirect hop re-validation, wall-clock deadlines |
-| `server/watchers/collectors.py` | Stage-1 collectors (`rss`, `github_releases`, `http_diff` w/ `ignore_regex`, quarantined `web_scout`) + safe URL `probe` |
-| `server/watchers/runner.py` | Topological DAG scheduler, tier-split concurrency, `[upstream_health]`, two-phase cursor/pending commit |
-| `server/watchers/health.py` | 0-LLM host health watchdog + daily online SQLite backup (`agy-health.service`) |
-| `server/watchers/__main__.py` | Watcher CLI (`probe`, `validate-graph`, `dry-run`, `graph-preview`, `topic plan-create|bind|plan-close|create|archive|reopen|delete`) |
-| `server/alpha_ssh.py` | Read-only SSH helper CLI (`alpha-ssh`) |
-| `server/set_env.py` | Exclusive `0600` atomic `.env` updater |
-| `scripts/deploy.ps1` & `deploy-local.sh` | Windows → Linux SSH deploy & on-box dev-to-prod deploy (runs offline Tier 1 gate, supports `--service-user`, verifies `/health`) |
-| `scripts/setup-vm.ps1` & `build-cidata-iso.ps1` | Reproducible VirtualBox + `cloud-init` provisioning (WHPX 1-vCPU safe) |
-| `scripts/set-bot-token.ps1` | Masked Windows GUI secret injector |
-| `systemd/agy-*.{service,timer,path}` | Hardened systemd units (`agy-telegram`, `agy-watcher`, `agy-health`) |
-| `tests/test_*.py` | 53 Tier 1 tests + 2 Tier 2 live-`agy` CLI E2E suites |
+| Repo | Merge Policy | Rationale |
+| :--- | :--- | :--- |
+| **`workspace/`** | **Always** Stage A + Stage B + **Human `[Merge]` / `[Discard]`** | Self-modifying `GEMINI.md`, `charter.md`, `scripts/check_due.*`, `.agents/skills/`, or `scripts/` persists across every future run & Liaison chat. |
+| **`state/`** | Stage A + Stage B → **Auto-merge if `"clean"`**, else human review | Private memory; never executes code and never wakes subscribers, while still scanned for prompt-injection persistence. |
+| **`output/`** | Stage A + Stage B → **Auto-merge** (`data_only`) or **Human `[Merge]`** (`code` / flagged) | Zero-friction for data/research missions; PR-style review for executable tools or anomalies. |
+
+- **Stage A — Deterministic Host Gate (0 LLM):** Extracts clean file diffs only (ignoring `.git/`), hard-blocking symlinks, path traversal, `.agents/hooks.json` / `.agents/settings.json`, oversized files, forbidden URL schemes (`tg://`, `javascript:`, `data:`), and unexpected binaries in `data_only` repos.
+- **Stage B — 0-Tool Adversarial Commit Scanner (`AGY_WATCHER_BRIEFING=1`):** Runs a dedicated Commit Security Audit rubric over `<untrusted_diff_...>` checking for persistent prompt-injection smuggling, malicious code/exfiltration in scripts/skills, and silent data corruption/scope drift → `{verdict: "clean" | "needs_review" | "reject", risk_level, findings[], summary}`.
 
 ---
 
-## 9. Remaining / Future Milestones
+## 6. Unified UI Architecture & Persona Boundary
 
-1. **Mantis Wave 3 (Low-Risk Ops & Script Hardening):** Minor defense-in-depth hardening in PowerShell deployment helpers and operational runbooks.
-2. **Additional UI / Input Adapters:** Leverage the channel-agnostic ledger and `CoreDeliveryEvent` seam to plug in a **Web UI** (report viewer + DAG visualizer), **Voice Notes**, **Meeting Transcripts**, or a restricted-profile **Gmail Adapter** (running strictly in a read-only/tainted profile).
-3. **Hardware Cutover (HP Elite 600 G9 Mini PC):** Provision Ubuntu 24.04 via Intel vPro/AMT IDER or `CIDATA` USB; separate admin sudo user from bridge service user; enable `ufw` allowing SSH only from LAN/VPN; disable or TLS-protect AMT post-provisioning; deploy via `.\scripts\deploy.ps1 -TargetHost hp-agy`.
+Because the Core Microkernel is headless and persona-free, **UI adapters cleanly own how you interact**:
+
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│                    UI Subsystems (Pluggable Frontends)                  │
+│  ┌────────────────┐  ┌─────────────────┐  ┌──────────────────────────┐  │
+│  │    Web GUI     │  │  Telegram &     │  │ Direct Native `agy` CLI  │  │
+│  │ (Tailscale     │  │  Future Voice / │  │ (Vanilla `agy`, zero     │  │
+│  │  HTTPS: repo   │  │  Video Calls    │  │  persona, no alpha-ssh   │  │
+│  │  browser, Git  │  │ (Alpha persona  │  │  wrapper needed)         │  │
+│  │  diffs, PR     │  │  applied here!  │  │                          │  │
+│  │  [Merge], chat)│  │  Forum Topic    │  │                          │  │
+│  │                │  │  Liaison + DM)  │  │                          │  │
+│  └───────┬────────┘  └────────┬────────┘  └────────────┬─────────────┘  │
+└──────────┼────────────────────┼────────────────────────┼────────────────┘
+           │                    │                        │
+           ▼                    ▼                        ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│             Core Daemon HTTP/JSON + Event API (127.0.0.1)               │
+│  GET/POST /missions · /missions/<id>/run · /merges/<id>/{approve,discard}│
+│  /missions/<id>/repo/{output,state,workspace}/{tree,file,log,diff} ·    │
+│  /events (SSE)                                                          │
+├─────────────────────────────────────────────────────────────────────────┤
+│                       Mission Microkernel Core                          │
+│  • Scheduler (cron/interval) + per-mission run locks                    │
+│  • Clone -> optional check_due -> `agy --sandbox` -> On-Failure Overseer│
+│  • 2-Stage Commit Scrutinizer (Deterministic + 0-Tool Security Audit)   │
+│  • 3-Repo Git Manager (`workspace/`, `state/`, `output/`)               │
+│  • SQLite Store (`bridge.db`: schedules, run logs, pending merges, chat)│
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+- **Persona strictly on human-to-human UI adapters:** Telegram (1:1 DM Concierge + per-mission Forum Topic Liaison) and future Voice / Video ("battle room") calls apply the **Alpha persona** (via `~/.gemini/config/agents/alpha/agent.md` or `alpha-voice/agent.md`) to keep a natural human-to-human feel. Direct CLI logins, sandbox workers, and technical tooling stay 100% **vanilla `agy`** (`alpha-ssh` is retired).
+- **Shared Liaison per Mission:** Each mission has **one** persistent Liaison `conversation_id` (`cwd = ~/missions/<id>/workspace`, `--add-dir state output`) backing its Telegram Forum Topic and Web GUI chat panel without ever blocking background runs.
+- **Safe Anywhere Web GUI Access (Tailscale):** Core + Web GUI binds strictly to `127.0.0.1` (zero open home-router ports). Exposing it via **`tailscale serve --bg http://127.0.0.1:8765`** provides automatic WireGuard encryption, valid HTTPS (`https://<host>.<tailnet>.ts.net`), mobile/laptop access from anywhere, and verified `Tailscale-User-Login` identity headers (enforced fail-closed alongside a local token).
+
+---
+
+## 6b. Global Skills & Shared Always-On Mission Rules
+
+Antigravity's native distinction between **Skills** (loaded on demand) and **Rules** (`GEMINI.md`, always active and inherited hierarchically) maps directly onto the two authoring/operating layers:
+
+1. **Mission Authoring & Audit Skill (`~/.gemini/config/skills/create-mission/SKILL.md` + `checklist.md`) — Dual-Mode On-Demand Skill:**
+   - **Operating Principle — Proposal-First Synthesis (Consultative, Not Interrogative):** Treat `checklist.md` as a **completeness rubric, not a rigid questionnaire**. When the user gives high-level intent, the agent proactively infers and drafts optimal, concrete defaults for every derivable item (e.g., probing whether an RSS/API feed exists to choose `check_due.py` vs. open-web cadence, proposing concrete `output/` table columns/structure, recommending `state/` dedup/tracking files, and choosing appropriate network/merge/timeout settings). Ask clarifying questions **only** for genuine ambiguity or personal preference (criteria, exclusions, private-data boundaries), then present a complete concrete draft the user can tweak or approve in one turn.
+   - **Mode 1 — Guided Creation (Primary User Journey):** Start any `agy` session (or Telegram DM / Web chat) and describe a goal in natural language. The agent fleshes out and synthesizes all five checklist areas:
+     1. **Mission description, role & workflow** → synthesizes `workspace/charter.md` & `workspace/GEMINI.md`.
+     2. **Inputs & delta/activation logic** → synthesizes `workspace/sources.md`, optional 0-LLM `workspace/scripts/check_due.py` + collection scripts, and `mission.json` schedule / `network` tier.
+     3. **Output format & merge policy** → initializes `output/README.md` and `merge_policy` (`data_only` vs. `code`, auto-merge vs. human `[Merge]`).
+     4. **Private state** → decides whether the mission is stateless or initializes `state/` files (`notes.md`, `ruled-out.md`, `watching.md`, cursors).
+     5. **Scaffold & self-verify** → initializes the 3 Git repos, writes `mission.json`, tests `check_due.py` (if present), runs Mode 2's checklist audit, and activates.
+   - **Mode 2 — Post-Creation & Retrospective Sanity-Check Audit:** Run the exact same rubric against any existing `~/missions/<id>/` (or across all missions after `checklist.md` evolves) to verify due diligence: flags missing/vague exclusions, stale `sources.md`, missing 0-LLM `check_due.py` where a fixed feed exists, under-specified `output/README.md`, misconfigured merge/network boundaries, or tight timeouts — and proposes concrete upgrade patches.
+   - Companion global skills: `manage-missions` (inspect/pause/tune/delete), `deep-research` (opt-in Spark Index / Kill-Step / TTD-DR methodology), and `commit-audit` (used by the Stage-B Commit Scrutinizer).
+
+2. **Shared Mission General Operating Rules (`~/missions/GEMINI.md`) — Always-On Inherited Rule:**
+   - Because `agy` walks up from `cwd` (`~/missions/<id>/workspace`), placing universal mission guidelines in `~/missions/GEMINI.md` (and mounting it `:ro` into every sandboxed run) automatically applies them to **every** mission with zero duplication:
+     - **Proactive self-evolution:** Missions are encouraged to improve their own `workspace/` (`charter.md`, `.agents/skills/`, `scripts/check_due.*`, helper scripts) whenever they discover better sources, dead links, or smarter workflows — knowing all `workspace/` edits pass through human `[Merge]` / `[Discard]` review.
+     - **Keep `workspace/sources.md` current** whenever data sources or peer mission reads change.
+     - **Output & quiet-run discipline:** Keep `output/README.md` accurate, write clear commit messages, and on quiet cycles commit only to `state/` so `output/` `HEAD` stays untouched.
+     - **Factual rigor:** Never fabricate URLs, metrics, or execution results; log dead ends transparently in `state/`.
+
+---
+
+## 7. Clean `v3` Branch Strategy & Module Scaffold
+
+On the **`v3`** branch (`main` untouched at `28e3a9a`), we build a lean, modular package while cherry-picking ~2,500 LOC of proven utilities (`telegram_client.py`, `formatting.py`, `attachments.py`, `ssrf.py`, `cron.py`, `agy_runner.py`, `transcript.py`, `approvals.py`, `health.py`, and VM/deploy scripts + `/etc/apparmor.d/agy`):
+
+```text
+server/ (clean v3 package on v3 branch)
+├── core/
+│   ├── config.py           # ~/missions paths, env settings, Tailscale/IPC auth
+│   ├── db.py               # SQLite WAL: bindings, schedules, run history, pending_merges
+│   ├── git_ops.py          # 3-repo init, shallow clone, clean working-tree diff extraction, atomic host commit
+│   ├── missions.py         # mission.json schema validation & peer-output read-only policy
+│   ├── sandbox.py          # Ephemeral clone -> optional check_due -> `agy --sandbox` (idle + max_duration)
+│   ├── overseer.py         # On-failure `agy` diagnostician (analyzes timeouts/crashes/rejects -> actionable alert)
+│   ├── scrutinizer.py      # Stage-A deterministic gate + Stage-B 0-tool adversarial diff scanner
+│   ├── scheduler.py        # Unconditional cron/interval loop + per-mission run locks
+│   └── api.py              # Localhost HTTP/JSON + SSE Core API (serving Web GUI, Telegram, & Liaison CLI)
+├── ui/
+│   ├── telegram.py         # Alpha-persona Forum Topic Liaison per mission, DM Concierge, [Merge]/[Discard], PNGs
+│   ├── liaison.py          # Shared per-mission Liaison & Alpha Concierge turn controller
+│   └── web/                # Lightweight pull-first Web GUI (mission browser, Git diff/PR merge, shared chat)
+├── hooks/
+│   └── hook_approve.py     # Global ~/.gemini/config/hooks.json guard (0-tool lockout, /tmp/run-<id> confinement, approvals)
+└── utils/                  # Cherry-picked: telegram_client.py, formatting.py, attachments.py, ssrf.py, cron.py, agy_runner.py, transcript.py, approvals.py, health.py
+```
+
+### Build Sequence & Verification on `v3`
+1. **Milestone 1 — Core Engine, Security, Overseer & 3-Tier Tests (Completed & Live-Verified):**
+   - Implemented `core/` (`config`, `db`, `git_ops`, `missions`, `sandbox`, `overseer`, `scrutinizer`, `scheduler`, `api`), `cli.py`, `hooks/hook_approve.py`, `global-config/` (`hooks.json`, `apparmor/agy`, `missions-GEMINI.md`, `skills/create-mission/`, `skills/commit-audit/`), and hardened systemd deployment.
+   - **Tier 1 (Offline Subsystem Unit/Contract Suites):** `test_missions_and_git.py`, `test_hooks_and_scrutinizer.py`, `test_scheduler_api_cli.py` (18 tests, 0 LLM).
+   - **Tier 2 (Live `agy --sandbox` Security & Daemon E2E, `RUN_LIVE_AGY_E2E=1`):** `test_live_sandbox_v3.py`, `test_e2e_sandbox_security.py` (OS-level secret/loopback/peer masking, `private_none` egress block, symlink & prompt-injection scrutiny), `test_e2e_daemon_overseer.py` (live `systemd` API/SSE + real timeout Overseer).
+   - **Tier 3 (Live User-Journey Qualification, `RUN_QUAL_TESTS=1`, optional `KEEP_QUAL_TRANSCRIPTS=1`):** `test_qual_user_journeys.py` covering `create-mission` Mode 1/2, open-web Mountain View Piano discovery + quiet run, 3-run `check_due.py` + `workspace/` PR merge gate, and multi-mission unidirectional peer isolation.
+2. **Milestone 2 — Telegram UI Adapter, Alpha Persona & Shared Mission Liaison (Next):** `ui/telegram.py` + `ui/liaison.py` + global skills (`manage-missions`, `deep-research`) — Forum Topic per mission, `[Merge]`/`[Discard]` inline cards, and 1:1 DM Alpha Concierge.
+3. **Milestone 3 — Pull-First Web GUI + Tailscale:** `ui/web/` dashboard (repo browser, side-by-side Git diff PR merges, `sources.md` viewer, shared Liaison chat) served privately via `tailscale serve`.
