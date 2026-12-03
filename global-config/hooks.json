@@ -1,0 +1,16 @@
+{
+  "mission-control-guard": {
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /home/agy/agy-server/server/hooks/hook_approve.py",
+            "timeout": 130
+          }
+        ]
+      }
+    ]
+  }
+}

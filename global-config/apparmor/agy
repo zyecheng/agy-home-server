@@ -1,0 +1,8 @@
+# Allow Antigravity CLI (/home/agy/.local/bin/agy) to create Linux terminal sandbox namespaces
+# while keeping kernel.apparmor_restrict_unprivileged_userns = 1 enforced OS-wide.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile agy /home/agy/.local/bin/agy flags=(unconfined) {
+  userns,
+}
