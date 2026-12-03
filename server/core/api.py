@@ -43,9 +43,12 @@ def _to_jsonable(obj: Any) -> Any:
 
 
 def _safe_repo_file_read(repo_dir: Path, rel_path: str) -> str:
-    norm = (rel_path or "").replace("\\", "/").strip("/")
+    raw = (rel_path or "").replace("\\", "/")
+    if not raw or raw.startswith("/") or "\x00" in raw:
+        raise ValueError(f"Unsafe repo file path: {rel_path!r}")
+    norm = raw.rstrip("/")
     parts = [p for p in norm.split("/") if p]
-    if not parts or any(p in (".", "..") for p in parts) or ".git" in parts or "\x00" in norm:
+    if not parts or any(p in (".", "..") for p in parts) or ".git" in parts or ":" in parts[0]:
         raise ValueError(f"Unsafe repo file path: {rel_path!r}")
     candidate = repo_dir.joinpath(*parts)
     cur = repo_dir

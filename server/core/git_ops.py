@@ -181,13 +181,16 @@ def list_repo_files(repo_dir: Path) -> list[str]:
 
 
 def _safe_repo_child(repo_dir: Path, rel_path: str) -> Path:
-    norm = (rel_path or "").replace("\\", "/").strip("/")
+    raw = (rel_path or "").replace("\\", "/")
+    if not raw or raw.startswith("/") or "\x00" in raw:
+        raise GitOpsError(f"Unsafe relative repo path: {rel_path!r}")
+    norm = raw.rstrip("/")
     parts = [p for p in norm.split("/") if p]
     if (
         not parts
         or any(p in (".", "..") for p in parts)
         or parts[0] == ".git"
-        or "\x00" in norm
+        or ":" in parts[0]
     ):
         raise GitOpsError(f"Unsafe relative repo path: {rel_path!r}")
     candidate = repo_dir.joinpath(*parts)
