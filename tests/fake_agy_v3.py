@@ -150,6 +150,27 @@ def main(argv: list[str]) -> int:
         )
         return 0
 
+    # 2b. Interactive Bridge Alpha Chief-of-Staff turn (AGY_BRIDGE_ORIGIN=bridge)
+    if os.environ.get("AGY_BRIDGE_ORIGIN") == "bridge":
+        conv_id = ""
+        for idx, tok in enumerate(argv):
+            if tok == "--conversation" and idx + 1 < len(argv):
+                conv_id = argv[idx + 1]
+                break
+        if not conv_id:
+            conv_id = f"conv-alpha-{os.environ.get('AGY_BRIDGE_BINDING_ID', '0')}"
+        first_line = (prompt.splitlines()[0] if prompt else "")[:160]
+        _emit(
+            out_format,
+            {
+                "conversation_id": conv_id,
+                "status": "SUCCESS",
+                "response": f"Alpha reply from cwd={Path(os.getcwd()).name} | {first_line}",
+                "duration_seconds": 0.1,
+            },
+        )
+        return 0
+
     # 3. Background Sandboxed Mission Worker call
     sandbox_root = Path(os.environ.get("AGY_SANDBOX_ROOT", ""))
     ws_dir = sandbox_root / "workspace"

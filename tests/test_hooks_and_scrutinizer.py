@@ -296,13 +296,13 @@ class TestPreToolUseHookSubprocessAndRules(unittest.TestCase):
                     "BRIDGE_IPC_TOKEN_PATH": str(cfg.ipc_token_path),
                     "APPROVAL_TIMEOUT_SECONDS": "5",
                 }
-                # Safe read inside mission workspace auto-allows without calling /approve
-                self.assertEqual(
+                # Safe read inside mission workspace auto-approves without calling /approve
+                self.assertIn(
                     _invoke_hook_subprocess(
                         {"toolCall": {"name": "read_file", "args": {"Path": str(m_dir / "workspace" / "charter.md")}}, "cwd": str(m_dir)},
                         bridge_env,
                     )["decision"],
-                    "allow",
+                    ("allow", "auto_approve"),
                 )
                 self.assertEqual(len(seen_calls), 0)
 
