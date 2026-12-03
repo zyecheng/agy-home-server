@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 [Unit]
-Description=Antigravity Home AI Server Telegram Bridge
+Description=Antigravity Autonomous Missions v3 Control Plane
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=300
@@ -15,7 +15,7 @@ WatchdogSec=120
 User=agy
 WorkingDirectory=/home/agy/agy-server
 Environment="PATH=/home/agy/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-ExecStart=/usr/bin/python3 -m server.bot
+ExecStart=/usr/bin/python3 -m server.cli serve
 Restart=always
 RestartSec=5
 KillMode=control-group
@@ -24,15 +24,15 @@ TimeoutStopSec=45
 StandardOutput=journal
 StandardError=journal
 
-# Service isolation hardening (blocks sudo escalation and tampering with bridge code/hooks/SSH keys)
+# Service isolation hardening (compatible with `agy --sandbox` + /etc/apparmor.d/agy)
 NoNewPrivileges=yes
 RestrictSUIDSGID=yes
 CapabilityBoundingSet=
 PrivateTmp=yes
 UMask=0077
 ProtectSystem=strict
-ReadWritePaths=/home/agy/agy-server/data /home/agy/agy-server/watcher-ipc /home/agy/alpha-assistant /home/agy/.gemini/antigravity-cli
-ReadOnlyPaths=/home/agy/agy-server /home/agy/alpha-assistant/.agents /home/agy/alpha-assistant/GEMINI.md -/home/agy/.gemini/antigravity-cli/settings.json
+ReadWritePaths=/home/agy/agy-server/data /home/agy/missions /home/agy/.gemini/antigravity-cli
+ReadOnlyPaths=/home/agy/agy-server /home/agy/missions/GEMINI.md /home/agy/.gemini/config -/home/agy/.gemini/antigravity-cli/settings.json
 InaccessiblePaths=/home/agy/.ssh
 
 [Install]
