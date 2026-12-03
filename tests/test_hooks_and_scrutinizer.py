@@ -16,7 +16,8 @@ from pathlib import Path
 from server.core.api import CoreApiServer
 from server.core.db import MissionStore
 from server.core.git_ops import FileChange, RepoDiff, _rmtree_force
-from server.core.missions import init_mission
+from server.core.missions import init_mission, resolve_readable_peer_outputs
+from server.core.sandbox import _build_sandbox_settings, _collect_sandbox_deny_paths
 from server.core.scheduler import MissionScheduler
 from server.core.scrutinizer import decide_merge_action, run_stage_a, run_stage_b
 from server.hooks.hook_approve import evaluate_hook_request
@@ -345,6 +346,47 @@ class TestCommitScrutinizerStageAAndB(unittest.TestCase):
         self.assertEqual(decide_merge_action(m_data, "output", stage_a_passed=True, verdict="needs_review"), "pending_merge")
         self.assertEqual(decide_merge_action(m_data, "output", stage_a_passed=True, verdict="reject"), "reject")
         self.assertEqual(decide_merge_action(m_code, "output", stage_a_passed=True, verdict="clean"), "pending_merge")
+
+    def test_sandbox_settings_masks_private_peers_peer_internals_data_and_sibling_runs(self) -> None:
+        td = Path(tempfile.mkdtemp())
+        try:
+            cfg = make_test_config(td)
+            init_mission(cfg.missions_dir, "pub-a", title="Pub A", network="public_only")
+            init_mission(cfg.missions_dir, "priv-b", title="Priv B", network="private_none")
+            pub_c = init_mission(cfg.missions_dir, "pub-c", title="Pub C", network="public_only")
+
+            my_run = cfg.runs_tmp_dir / "agy-run-111"
+            other_run = cfg.runs_tmp_dir / "agy-run-222"
+            my_run.mkdir(parents=True)
+            other_run.mkdir(parents=True)
+
+            peers = resolve_readable_peer_outputs(cfg.missions_dir, pub_c)
+            deny_paths = _collect_sandbox_deny_paths(cfg, "pub-c", my_run, peers)
+            settings = _build_sandbox_settings(
+                my_run / "workspace",
+                my_run / "state",
+                my_run / "output",
+                list(peers.values()),
+                deny_paths,
+                network="public_only",
+            )
+            deny_rules = set(settings["permissions"]["deny"])
+            # Non-allowed sibling mission `priv-b` masked completely
+            self.assertIn(f"read_file({cfg.missions_dir / 'priv-b'})", deny_rules)
+            # Canonical self dir `pub-c` masked completely
+            self.assertIn(f"read_file({cfg.missions_dir / 'pub-c'})", deny_rules)
+            # Allowed peer `pub-a` has workspace/state/mission.json/output/.git masked, but NOT output/
+            self.assertIn(f"read_file({cfg.missions_dir / 'pub-a' / 'state'})", deny_rules)
+            self.assertIn(f"read_file({cfg.missions_dir / 'pub-a' / 'workspace'})", deny_rules)
+            self.assertIn(f"read_file({cfg.missions_dir / 'pub-a' / 'mission.json'})", deny_rules)
+            self.assertIn(f"read_file({cfg.missions_dir / 'pub-a' / 'output' / '.git'})", deny_rules)
+            self.assertNotIn(f"read_file({cfg.missions_dir / 'pub-a' / 'output'})", deny_rules)
+            # Server data dir & concurrent sibling run dir masked
+            self.assertIn(f"read_file({cfg.db_path.parent})", deny_rules)
+            self.assertIn(f"read_file({other_run})", deny_rules)
+            self.assertNotIn(f"read_file({my_run})", deny_rules)
+        finally:
+            _rmtree_force(td)
 
 
 if __name__ == "__main__":

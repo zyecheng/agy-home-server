@@ -125,11 +125,73 @@ def _run_check_due(
     )
 
 
+def _collect_sandbox_deny_paths(
+    config: ServerConfig,
+    mission_id: str,
+    run_dir: Path,
+    peer_outputs: dict[str, Path],
+) -> list[Path]:
+    """Collect host paths to mask via `permissions.deny` (`read_file(...)`) inside `agy --sandbox`.
+
+    `agy --sandbox` mounts the host filesystem read-only by default; adding paths to
+    `permissions.deny` hides them at the Linux mount-namespace level inside `run_command`.
+    """
+    deny: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        try:
+            key = str(p)
+        except Exception:
+            return
+        if key not in seen and p.exists():
+            seen.add(key)
+            deny.append(p)
+
+    # 1. Mask server data dir (bridge.db, ipc.token, backups, failed_runs, staged_merges) & .env
+    _add(config.db_path.parent)
+    _add(config.ipc_token_path)
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    _add(repo_root / ".env")
+    _add(Path.home() / ".ssh")
+
+    # 2. Mask canonical missions_dir entries except shared read-only docs and allowed peer `output/` dirs
+    allowed_peer_ids = set(peer_outputs.keys())
+    shared_allowed = {"GEMINI.md", "profile.md", "taste_log.md"}
+    if config.missions_dir.is_dir() and not config.missions_dir.is_symlink():
+        for entry in sorted(config.missions_dir.iterdir()):
+            if entry.name in shared_allowed:
+                continue
+            if entry.name in allowed_peer_ids and entry.is_dir() and not entry.is_symlink():
+                # Expose ONLY `<peer>/output` (excluding `<peer>/output/.git`)
+                for child in sorted(entry.iterdir()):
+                    if child.name == "output":
+                        _add(child / ".git")
+                    else:
+                        _add(child)
+            else:
+                # Mask canonical self dir (worker uses /tmp clone) and all non-allowed sibling missions
+                _add(entry)
+
+    # 3. Mask concurrent sibling sandbox run dirs under runs_tmp_dir
+    if config.runs_tmp_dir.is_dir() and not config.runs_tmp_dir.is_symlink():
+        try:
+            my_resolved = run_dir.resolve()
+            for entry in sorted(config.runs_tmp_dir.iterdir()):
+                if entry.name.startswith("agy-run-") and entry.resolve() != my_resolved:
+                    _add(entry)
+        except OSError:
+            pass
+
+    return deny
+
+
 def _build_sandbox_settings(
     ws_dir: Path,
     st_dir: Path,
     out_dir: Path,
     ro_paths: list[Path],
+    deny_paths: list[Path] | None = None,
     *,
     network: str,
 ) -> dict[str, Any]:
@@ -151,12 +213,17 @@ def _build_sandbox_settings(
     if network == "public_only":
         allow.append("read_url(*)")
 
+    deny = [f"read_file({dp})" for dp in (deny_paths or [])]
+    perms: dict[str, Any] = {"allow": allow}
+    if deny:
+        perms["deny"] = deny
+
     return {
         "enableTerminalSandbox": True,
         "toolPermission": "proceed-in-sandbox",
         "allowNonWorkspaceAccess": False,
         "trustedWorkspaces": [str(ws_dir), str(st_dir), str(out_dir)],
-        "permissions": {"allow": allow},
+        "permissions": perms,
     }
 
 
@@ -355,7 +422,10 @@ def execute_mission_run(
         idle_timeout = float(iso.get("idle_timeout_seconds") or 300)
         max_duration = int(iso.get("max_duration_seconds") or 1800)
 
-        settings = _build_sandbox_settings(ws_dir, st_dir, out_dir, ro_paths, network=network)
+        deny_paths = _collect_sandbox_deny_paths(config, mid, run_dir, peer_outputs)
+        settings = _build_sandbox_settings(
+            ws_dir, st_dir, out_dir, ro_paths, deny_paths, network=network
+        )
         prompt = _build_worker_prompt(
             config,
             mission,
@@ -502,7 +572,7 @@ def execute_mission_run(
             conv_id=agy_result.conversation_id,
             summary=full_summary,
         )
-        if prune_brain_on_success:
+        if prune_brain_on_success and os.environ.get("AGY_KEEP_RUN_BRAINS") != "1":
             _prune_ephemeral_brain(config, agy_result.conversation_id)
 
         return RunOutcome(
