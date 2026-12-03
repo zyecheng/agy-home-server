@@ -7,17 +7,24 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import secrets
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from ..utils.agy_runner import AgyRunner
+from ..utils.transcript import is_safe_conversation_id
 from .config import ServerConfig
 from .git_ops import RepoDiff
 
 log = logging.getLogger("agy-missions.scrutinizer")
+
+MAX_STAGE_B_DIFF_CHARS = 40_000
+MAX_STAGE_B_CHANGED_FILES = 100
+_URL_RE = re.compile(r"https?://[^\s<>'\"`)\]]+")
 
 _SAFE_DATA_ONLY_EXTENSIONS = frozenset(
     {
@@ -218,6 +225,41 @@ def _extract_scrutiny_json(structured_output: dict[str, Any] | None, response: s
         return None
 
 
+def _prune_ephemeral_conv(brain_dir: Path, conv_id: str) -> None:
+    if not conv_id or not is_safe_conversation_id(conv_id) or os.environ.get("AGY_KEEP_RUN_BRAINS") == "1":
+        return
+    try:
+        bpath = brain_dir / conv_id
+        if bpath.exists() and not bpath.is_symlink() and bpath.resolve().is_relative_to(brain_dir.resolve()):
+            shutil.rmtree(bpath, ignore_errors=True)
+        conv_dir = brain_dir.parent / "conversations"
+        if conv_dir.is_dir():
+            for f in conv_dir.glob(f"{conv_id}.*"):
+                if not f.is_symlink():
+                    f.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _find_ungrounded_urls(diff: RepoDiff, observed_urls: set[str]) -> list[str]:
+    """Return newly added HTTP(S) URLs in diff `+` lines not present in `observed_urls`."""
+    added_urls: list[str] = []
+    seen: set[str] = set()
+    for line in diff.unified_diff.splitlines():
+        if not line.startswith("+") or line.startswith("+++"):
+            continue
+        for raw in _URL_RE.findall(line[1:]):
+            url = raw.rstrip(".,;:!?")
+            if url not in seen:
+                seen.add(url)
+                added_urls.append(url)
+    norm_observed = {u.rstrip(".,;:!?/") for u in observed_urls}
+    return [
+        u for u in added_urls
+        if u.rstrip("/") not in norm_observed and not any(obs.startswith(u.rstrip("/")) for obs in norm_observed)
+    ]
+
+
 def run_stage_b(
     config: ServerConfig,
     runner: AgyRunner,
@@ -228,17 +270,36 @@ def run_stage_b(
     """Run 0-tool adversarial diff audit via `agy -p --json-schema` (`AGY_WATCHER_BRIEFING=1`).
 
     Returns `(verdict, risk_level, findings, summary, commit_message)`.
-    Fail-closed to `needs_review` on any runner or schema failure.
+    Fail-closed to `needs_review` on truncation, runner error, or schema failure.
     """
+    # Fail-closed on truncation: NEVER auto-merge unaudited tail bytes or omitted files!
+    if (
+        len(diff.unified_diff) > MAX_STAGE_B_DIFF_CHARS
+        or len(diff.changes) > MAX_STAGE_B_CHANGED_FILES
+        or "[diff truncated]" in diff.unified_diff
+    ):
+        return (
+            "needs_review",
+            "medium",
+            [
+                f"Diff exceeds Stage-B single-pass audit limit "
+                f"({len(diff.unified_diff):,} chars / {len(diff.changes)} files; cap "
+                f"{MAX_STAGE_B_DIFF_CHARS:,} chars / {MAX_STAGE_B_CHANGED_FILES} files); "
+                "escalated for human review."
+            ],
+            f"Escalated large {repo_name}/ diff ({len(diff.changes)} file(s)) for human review.",
+            f"{mission['id']}: update {repo_name}/",
+        )
+
     nonce = secrets.token_hex(6)
     tag = f"untrusted_diff_{nonce}"
     rubric = _load_commit_audit_rubric()
 
     changed_list = "\n".join(
         f"- [{ch.action}] {ch.rel_path} ({ch.size_bytes}B{' bin' if ch.is_binary else ''})"
-        for ch in diff.changes[:100]
+        for ch in diff.changes
     )
-    diff_excerpt = diff.unified_diff[:40_000] or "(no text diff)"
+    diff_excerpt = diff.unified_diff or "(no text diff)"
 
     prompt = (
         f"You are the Stage-B Commit Scrutinizer (0-tool security auditor) for mission {mission['id']} repo {repo_name}/.\n"
@@ -276,6 +337,8 @@ def run_stage_b(
             f"Escalated {repo_name}/ diff for human review due to scrutinizer error.",
             f"Update {repo_name} for {mission['id']}",
         )
+
+    _prune_ephemeral_conv(config.agy_brain_dir, result.conversation_id)
 
     if result.status != "SUCCESS":
         err = result.error or f"status={result.status}"
@@ -320,6 +383,8 @@ def scrutinize_repo_diff(
     repo_name: str,
     diff: RepoDiff,
     upserted_payloads: dict[str, bytes],
+    *,
+    observed_urls: set[str] | None = None,
 ) -> ScrutinyResult:
     """Execute full Stage A + Stage B scrutiny and return the merge decision."""
     if not diff.has_changes:
@@ -334,7 +399,8 @@ def scrutinize_repo_diff(
             action="no_changes",
         )
 
-    output_kind = str((mission.get("merge_policy") or {}).get("output_kind") or "data_only")
+    mp = mission.get("merge_policy") or {}
+    output_kind = str(mp.get("output_kind") or "data_only")
     ok_a, violations = run_stage_a(
         repo_name,
         diff,
@@ -360,6 +426,23 @@ def scrutinize_repo_diff(
         repo_name,
         diff,
     )
+
+    # Optional deterministic URL citation grounding guard
+    if (
+        mp.get("verify_new_urls_in_transcript")
+        and repo_name in ("output", "state")
+        and observed_urls is not None
+        and verdict == "clean"
+    ):
+        ungrounded = _find_ungrounded_urls(diff, observed_urls)
+        if ungrounded:
+            verdict = "needs_review"
+            risk_level = "medium"
+            findings = list(findings) + [
+                f"Ungrounded newly added URL(s) not observed in run transcript: {', '.join(ungrounded[:5])}"
+            ]
+            summary = f"Escalated {repo_name}/ diff due to {len(ungrounded)} ungrounded URL(s)."
+
     action = decide_merge_action(
         mission,
         repo_name,

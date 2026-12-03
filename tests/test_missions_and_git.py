@@ -198,6 +198,14 @@ class TestGitOpsWorkingTreeSafety(unittest.TestCase):
                 wops = stage_file_ops(tmp / "ws_stage", wdiff.changes, wpay)
                 apply_staged_ops_and_commit(ws, wops, staging_dir=tmp / "ws_stage", commit_message="Add script")
                 self.assertTrue(bool((ws / "scripts" / "check_due.sh").stat().st_mode & stat.S_IXUSR))
+
+                # Mode-only chmod change (0755 -> 0644) must still be detected in diff!
+                ws_cand2 = tmp / "ws_cand2"
+                shallow_clone_repo(ws, ws_cand2)
+                (ws_cand2 / "scripts" / "check_due.sh").chmod(0o644)
+                mdiff, _ = extract_clean_working_tree_diff("workspace", ws, ws_cand2)
+                self.assertEqual([c.rel_path for c in mdiff.changes], ["scripts/check_due.sh"])
+                self.assertIn("mode changed", mdiff.unified_diff)
         finally:
             _rmtree_force(Path(td))
 

@@ -73,6 +73,7 @@ class CoreApiServer:
         scheduler: MissionScheduler,
         *,
         approval_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        allow_tailscale_header_auth: bool = False,
     ) -> None:
         self.config = config
         self.scheduler = scheduler
@@ -80,6 +81,10 @@ class CoreApiServer:
         self.events = scheduler.events
         self.ipc_token = ensure_ipc_token(config.ipc_token_path)
         self.approval_handler = approval_handler
+        # Control Plane IPC (127.0.0.1:8765) defaults to X-Bridge-Token ONLY so local processes
+        # cannot spoof Tailscale-User-Login. Milestone 3 Web GUI will enable Tailscale auth on its
+        # dedicated tailscale-served listener.
+        self.allow_tailscale_header_auth = allow_tailscale_header_auth
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -95,7 +100,7 @@ class CoreApiServer:
         tok = (headers.get("X-Bridge-Token") or "").strip()
         if tok and hmac.compare_digest(tok, self.ipc_token):
             return "ipc_token"
-        if self.config.tailscale_allowed_users:
+        if self.allow_tailscale_header_auth and self.config.tailscale_allowed_users:
             ts_user = (headers.get("Tailscale-User-Login") or "").strip().lower()
             if ts_user and ts_user in self.config.tailscale_allowed_users:
                 return f"tailscale:{ts_user}"

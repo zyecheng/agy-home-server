@@ -14,6 +14,7 @@ from ..utils.agy_runner import AgyResult, AgyRunner
 from ..utils.transcript import iter_transcript_entries, resolve_transcript_file
 from .config import ServerConfig
 from .git_ops import RepoDiff
+from .scrutinizer import _prune_ephemeral_conv
 
 log = logging.getLogger("agy-missions.overseer")
 
@@ -143,6 +144,7 @@ def diagnose_failed_run(
             effort="low",
             create_workspace=True,
         )
+        _prune_ephemeral_conv(config.agy_brain_dir, overseer_res.conversation_id)
         if overseer_res.status == "SUCCESS" and overseer_res.response.strip():
             return overseer_res.response.strip()[:8000]
     except Exception as exc:

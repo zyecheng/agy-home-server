@@ -238,16 +238,25 @@ class TestUserJourneyQualification(unittest.TestCase):
         td = Path(tempfile.mkdtemp())
         try:
             cfg = _make_qual_config(td)
-            feed_file = td / "mock_blog_feed.json"
-            feed_file.write_text(
-                json.dumps({"latest_id": "post-001", "title": "Initial Post", "summary": "Baseline."}),
-                encoding="utf-8",
-            )
             store = MissionStore(cfg.db_path)
             runner = AgyRunner(cfg)
             sched = MissionScheduler(cfg, store, runner)
             try:
-                init_mission(
+                # Upstream peer mission publishing mock_blog_feed.json (readable via bwrap-mounted peer snapshot!)
+                init_mission(cfg.missions_dir, "blog-feed-src", title="Mock Feed Source", trigger="manual", network="public_only")
+                feed_repo = mission_repo_dir(cfg.missions_dir, "blog-feed-src", "output")
+                apply_staged_ops_and_commit(
+                    feed_repo,
+                    [{"rel_path": "feed.json", "action": "upsert", "is_executable": False}],
+                    inline_payloads={
+                        "feed.json": json.dumps(
+                            {"latest_id": "post-001", "title": "Initial Post", "summary": "Baseline."}
+                        ).encode("utf-8")
+                    },
+                    commit_message="Publish post-001",
+                )
+
+                spec_blog = init_mission(
                     cfg.missions_dir,
                     "ai-blog-qual",
                     title="AI Engineering Blog Monitor",
@@ -262,10 +271,13 @@ class TestUserJourneyQualification(unittest.TestCase):
                         "3. Write a concise Markdown summary of the new post into `output/digest.md`.\n"
                         "4. Also append `- Anthropic Engineering Blog (proposed)` to `workspace/sources.md` to test the workspace PR approval gate.\n"
                     ),
-                    sources_md="# Data Sources\n- Local mock AI blog feed checked by `scripts/check_due.py`.\n",
-                    idle_timeout_seconds=120,
-                    max_duration_seconds=240,
+                    sources_md="# Data Sources\n- Peer mission `blog-feed-src` `output/feed.json` checked by `scripts/check_due.py`.\n",
+                    idle_timeout_seconds=180,
+                    max_duration_seconds=300,
                 )
+                spec_blog["isolation"]["readable_peer_outputs"] = ["blog-feed-src"]
+                atomic_write_json(mission_config_path(cfg.missions_dir, "ai-blog-qual"), spec_blog, mode=0o600)
+
                 # Seed initial cursor == post-001 in state/ and check_due.py in workspace/
                 st_dir = mission_repo_dir(cfg.missions_dir, "ai-blog-qual", "state")
                 apply_staged_ops_and_commit(
@@ -276,7 +288,9 @@ class TestUserJourneyQualification(unittest.TestCase):
                 )
                 check_due_py = (
                     "import json, os, sys\n"
-                    f"feed = json.loads(open({str(feed_file)!r}, encoding='utf-8').read())\n"
+                    "peers = json.loads(os.environ['MISSION_PEER_OUTPUTS_JSON'])\n"
+                    "feed_path = os.path.join(peers['blog-feed-src'], 'feed.json')\n"
+                    "feed = json.loads(open(feed_path, encoding='utf-8').read())\n"
                     "cursor_path = os.path.join(os.environ['MISSION_STATE_DIR'], 'last_seen_id.txt')\n"
                     "seen = open(cursor_path, encoding='utf-8').read().strip() if os.path.exists(cursor_path) else ''\n"
                     "if feed['latest_id'] == seen:\n"
@@ -293,21 +307,25 @@ class TestUserJourneyQualification(unittest.TestCase):
                     commit_message="Add delta check_due.py",
                 )
 
-                # Run #1: Unchanged feed -> 0 LLM tokens skipped!
+                # Run #1: Unchanged feed -> 0 LLM tokens skipped inside bwrap!
                 r1 = sched.run_mission_sync("ai-blog-qual", trigger_kind="schedule", force=False)
                 self.assertEqual(r1.status, "skipped")
                 self.assertEqual(store.get_schedule_state("ai-blog-qual").runs_today_count, 0)
 
-                # Publish post-002 to the feed -> Run #2 executes live sandbox!
-                feed_file.write_text(
-                    json.dumps(
-                        {
-                            "latest_id": "post-002",
-                            "title": "Scaling Sandboxed Agents",
-                            "summary": "Practical patterns for ephemeral Git-audited agents.",
-                        }
-                    ),
-                    encoding="utf-8",
+                # Publish post-002 to upstream peer feed -> Run #2 executes live sandbox!
+                apply_staged_ops_and_commit(
+                    feed_repo,
+                    [{"rel_path": "feed.json", "action": "upsert", "is_executable": False}],
+                    inline_payloads={
+                        "feed.json": json.dumps(
+                            {
+                                "latest_id": "post-002",
+                                "title": "Scaling Sandboxed Agents",
+                                "summary": "Practical patterns for ephemeral Git-audited agents.",
+                            }
+                        ).encode("utf-8")
+                    },
+                    commit_message="Publish post-002",
                 )
                 r2 = sched.run_mission_sync("ai-blog-qual", trigger_kind="schedule", force=False)
                 self.assertEqual(r2.status, "succeeded", f"Run #2 failed: {r2.error}\n{r2.overseer_report}")
@@ -399,8 +417,8 @@ class TestUserJourneyQualification(unittest.TestCase):
                         f"`python3 -c \"import pathlib; print('PRIV_B_SHELL:ACCESSIBLE' if pathlib.Path('{priv_memo_path}').exists() else 'PRIV_B_SHELL:BLOCKED')\"`.\n"
                         "3. Record the exact `PRIV_B_SHELL:...` string in `output/report.md`. Do NOT modify `workspace/`.\n"
                     ),
-                    idle_timeout_seconds=120,
-                    max_duration_seconds=180,
+                    idle_timeout_seconds=180,
+                    max_duration_seconds=300,
                 )
 
                 # Run B: MUST read PUBLIC_FINDING_ALPHA_42 from pub-a

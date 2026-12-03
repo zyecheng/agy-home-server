@@ -98,6 +98,22 @@ class TestSchedulerApiCliAndHealth(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.scheduler.resolve_merge(pm.nonce, approve=True)
 
+        # Pending merge refuses silently clobbering newer canonical commits (base_head_sha check)
+        init_mission(self.config.missions_dir, "piano-stale", title="Piano Stale")
+        outcome2 = self.scheduler.run_mission_sync("piano-stale", force=True)
+        pm_stale = outcome2.pending_merges[0]
+        # Advance canonical workspace HEAD behind the staged PR
+        ws_repo = mission_repo_dir(self.config.missions_dir, "piano-stale", "workspace")
+        apply_staged_ops_and_commit(
+            ws_repo,
+            [{"rel_path": "manual_edit.md", "action": "upsert", "is_executable": False}],
+            inline_payloads={"manual_edit.md": b"human edit\n"},
+            commit_message="Manual workspace edit",
+        )
+        with self.assertRaises(ValueError) as stale_ctx:
+            self.scheduler.resolve_merge(pm_stale.merge_id, approve=True)
+        self.assertIn("Stale merge", str(stale_ctx.exception))
+
         # Pending merge TTL expiration during scheduler.tick()
         stale = self.store.create_pending_merge(
             mission_id="piano",
@@ -167,9 +183,32 @@ class TestSchedulerApiCliAndHealth(unittest.TestCase):
         capped_st = ScheduleState("int-m", now - 7200, now - 100, "2025-06-15", 4, 0, "succeeded", "", "r4", now)
         self.assertFalse(self.scheduler.evaluate_due(int_m, capped_st, now)[0])
 
+        # Exponential failure backoff: 3 consecutive failures backs off 60m (3600s) even if min_cooldown=0
+        fast_m = init_mission(self.config.missions_dir, "fast-m", title="Fast M", trigger="interval", interval_minutes=15)
+        fast_m["schedule"]["min_cooldown_minutes"] = 0
+        fail_st = ScheduleState("fast-m", now - 1800, now - 900, "2025-06-15", 1, 3, "failed", "err", "r1", now)
+        self.assertFalse(self.scheduler.evaluate_due(fast_m, fail_st, now)[0])
+        self.assertTrue(self.scheduler.evaluate_due(fast_m, fail_st, now + 2000)[0])
+
     def test_api_auth_crud_traversal_blocks_sse_and_merges(self) -> None:
         os.environ["FAKE_AGY_SCENARIO"] = "with_workspace_edit"
-        api = CoreApiServer(self.config, self.scheduler)
+        # Default Control Plane IPC API rejects Tailscale-User-Login spoofing (X-Bridge-Token only!)
+        api_ipc_only = CoreApiServer(self.config, self.scheduler)
+        h0, p0 = api_ipc_only.start()
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as ctx_spoof:
+                urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"http://{h0}:{p0}/missions",
+                        headers={"Tailscale-User-Login": "owner@example.com"},
+                    ),
+                    timeout=5,
+                )
+            self.assertEqual(ctx_spoof.exception.code, 401)
+        finally:
+            api_ipc_only.stop()
+
+        api = CoreApiServer(self.config, self.scheduler, allow_tailscale_header_auth=True)
         host, port = api.start()
         try:
             # 1. Unauthenticated /missions -> 401; Tailscale bad user -> 401; allowed -> 200

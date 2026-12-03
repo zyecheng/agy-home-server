@@ -207,21 +207,25 @@ def _safe_repo_child(repo_dir: Path, rel_path: str) -> Path:
 
 
 def shallow_clone_repo(src_repo: Path, dst_dir: Path) -> None:
-    """Create an isolated shallow clone of src_repo with origin remote removed."""
+    """Create an isolated depth-1 shallow clone of src_repo with origin remote removed."""
     if src_repo.is_symlink() or not (src_repo / ".git").exists():
         raise GitOpsError(f"Invalid source git repository: {src_repo}")
     if dst_dir.exists():
         _rmtree_force(dst_dir)
     dst_dir.parent.mkdir(parents=True, exist_ok=True)
+    # Use file:// URI so Git honors `--depth 1` for local repositories
+    src_uri = src_repo.resolve().as_uri()
     proc = subprocess.run(
         [
             "git",
             "clone",
             "-c",
             "core.autocrlf=false",
+            "--depth",
+            "1",
             "--no-hardlinks",
             "--quiet",
-            str(src_repo),
+            src_uri,
             str(dst_dir),
         ],
         capture_output=True,
@@ -236,6 +240,18 @@ def shallow_clone_repo(src_repo: Path, dst_dir: Path) -> None:
     _run_git(dst_dir, ["config", "user.name", "Mission Worker"])
     _run_git(dst_dir, ["config", "user.email", "worker@localhost"])
     _run_git(dst_dir, ["config", "core.autocrlf", "false"])
+
+
+def copy_repo_snapshot_readonly(src_repo: Path, dst_dir: Path, *, max_file_bytes: int = MAX_FILE_BYTES_DEFAULT) -> None:
+    """Copy regular non-symlink working-tree files (excluding `.git/`) into a read-only snapshot dir."""
+    if dst_dir.exists():
+        _rmtree_force(dst_dir)
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    files, _sym, _spec, _over = _scan_tree(src_repo, max_file_bytes=max_file_bytes)
+    for rel, (data, _is_exec) in files.items():
+        target = _safe_repo_child(dst_dir, rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_bytes(target, data, mode=0o444)
 
 
 def _is_likely_binary(data: bytes) -> bool:
@@ -356,9 +372,10 @@ def extract_clean_working_tree_diff(
 
         if in_cand:
             cand_bytes, cand_exec = cand_files[rel]
-            base_bytes = base_files[rel][0] if in_base else None
-            if base_bytes is not None and base_bytes == cand_bytes:
+            base_bytes, base_exec = base_files[rel] if in_base else (None, False)
+            if base_bytes is not None and base_bytes == cand_bytes and base_exec == cand_exec:
                 continue
+            mode_only_change = base_bytes is not None and base_bytes == cand_bytes and base_exec != cand_exec
             is_bin = _is_likely_binary(cand_bytes) or (
                 base_bytes is not None and _is_likely_binary(base_bytes)
             )
@@ -373,7 +390,11 @@ def extract_clean_working_tree_diff(
             )
             upserted_payloads[rel] = cand_bytes
             if diff_len < max_diff_chars:
-                if is_bin:
+                if mode_only_change:
+                    old_m = "0755" if base_exec else "0644"
+                    new_m = "0755" if cand_exec else "0644"
+                    chunk = f"--- a/{rel}\n+++ b/{rel}\n[mode changed: {old_m} -> {new_m}]\n"
+                elif is_bin:
                     chunk = (
                         f"--- {'a/' + rel if in_base else '/dev/null'}\n"
                         f"+++ b/{rel}\n[binary file: {len(cand_bytes)} bytes]\n"

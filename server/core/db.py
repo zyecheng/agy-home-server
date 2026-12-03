@@ -66,6 +66,7 @@ class PendingMerge:
     commit_message: str
     created_at: float
     expires_at: float
+    base_head_sha: str = ""
     resolved_at: float | None = None
     resolved_by: str = ""
 
@@ -157,6 +158,7 @@ class MissionStore:
                     file_ops_json TEXT NOT NULL DEFAULT '[]',
                     staging_dir TEXT NOT NULL DEFAULT '',
                     commit_message TEXT NOT NULL DEFAULT '',
+                    base_head_sha TEXT NOT NULL DEFAULT '',
                     created_at REAL NOT NULL,
                     expires_at REAL NOT NULL,
                     resolved_at REAL,
@@ -196,6 +198,15 @@ class MissionStore:
                 );
                 """
             )
+            # Additive schema migration for existing v3 databases
+            cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(pending_merges);").fetchall()
+            }
+            if "base_head_sha" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE pending_merges ADD COLUMN base_head_sha TEXT NOT NULL DEFAULT '';"
+                )
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
     def close(self) -> None:
@@ -471,6 +482,7 @@ class MissionStore:
             commit_message=str(row["commit_message"]),
             created_at=float(row["created_at"]),
             expires_at=float(row["expires_at"]),
+            base_head_sha=str(row["base_head_sha"]) if "base_head_sha" in row.keys() else "",
             resolved_at=float(row["resolved_at"]) if row["resolved_at"] is not None else None,
             resolved_by=str(row["resolved_by"]),
         )
@@ -489,6 +501,7 @@ class MissionStore:
         file_ops: list[dict[str, Any]],
         staging_dir: str,
         commit_message: str,
+        base_head_sha: str = "",
         ttl_seconds: int = 7 * 86400,
     ) -> PendingMerge:
         now = time.time()
@@ -501,8 +514,9 @@ class MissionStore:
                 INSERT INTO pending_merges (
                     merge_id, nonce, mission_id, run_id, repo_name, status,
                     risk_level, verdict, summary, findings_json, diff_text,
-                    file_ops_json, staging_dir, commit_message, created_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    file_ops_json, staging_dir, commit_message, base_head_sha,
+                    created_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     merge_id,
@@ -518,6 +532,7 @@ class MissionStore:
                     json.dumps(file_ops, ensure_ascii=False),
                     staging_dir,
                     commit_message[:500],
+                    base_head_sha[:64],
                     now,
                     expires_at,
                 ),

@@ -20,7 +20,7 @@ from ..utils.agy_runner import AgyRunner
 from ..utils.cron import most_recent_cron_slot, next_cron_slot
 from .config import ServerConfig, atomic_write_json
 from .db import MissionStore, PendingMerge, ScheduleState
-from .git_ops import apply_staged_ops_and_commit
+from .git_ops import apply_staged_ops_and_commit, get_head_sha
 from .missions import (
     MissionValidationError,
     delete_mission_dir,
@@ -159,6 +159,12 @@ class MissionScheduler:
         cooldown_sec = int(sched.get("min_cooldown_minutes") or 0) * 60
         if st.last_run_at > 0 and cooldown_sec > 0 and (now_ts - st.last_run_at) < cooldown_sec:
             return False, max(st.next_run_at, st.last_run_at + cooldown_sec)
+
+        # Exponential failure backoff so broken missions don't burn max_runs_per_day LLM+Overseer calls
+        if st.consecutive_failures >= 1 and st.last_run_at > 0:
+            backoff_sec = min(6 * 3600, 900 * (2 ** min(st.consecutive_failures - 1, 5)))
+            if (now_ts - st.last_run_at) < backoff_sec:
+                return False, max(st.next_run_at, st.last_run_at + backoff_sec)
 
         if trigger == "cron":
             expr = str(sched.get("cron") or "")
@@ -406,6 +412,7 @@ class MissionScheduler:
         *,
         approve: bool,
         resolved_by: str = "cli",
+        force: bool = False,
     ) -> dict[str, Any]:
         """Approve (commit to canonical host Git repo) or discard a staged pending merge."""
         pm = self.find_merge(merge_id_or_nonce)
@@ -433,6 +440,14 @@ class MissionScheduler:
                 canonical_repo = mission_repo_dir(
                     self.config.missions_dir, fresh.mission_id, fresh.repo_name
                 )
+                # Optimistic concurrency lock: refuse silently clobbering newer commits unless force=True
+                if fresh.base_head_sha and not force:
+                    cur_head = get_head_sha(canonical_repo)
+                    if cur_head and cur_head != fresh.base_head_sha:
+                        raise ValueError(
+                            f"Stale merge '{fresh.merge_id}': {fresh.repo_name}/ HEAD changed "
+                            f"({fresh.base_head_sha[:7]} -> {cur_head[:7]}); discard or pass force=True"
+                        )
                 staging_path = Path(fresh.staging_dir) if fresh.staging_dir else None
                 new_sha = apply_staged_ops_and_commit(
                     canonical_repo,

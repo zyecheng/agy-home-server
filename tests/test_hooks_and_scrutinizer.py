@@ -17,9 +17,15 @@ from server.core.api import CoreApiServer
 from server.core.db import MissionStore
 from server.core.git_ops import FileChange, RepoDiff, _rmtree_force
 from server.core.missions import init_mission, resolve_readable_peer_outputs
-from server.core.sandbox import _build_sandbox_settings, _collect_sandbox_deny_paths
+from server.core.sandbox import _build_sandbox_settings, _collect_sandbox_deny_paths, _stage_readonly_context
 from server.core.scheduler import MissionScheduler
-from server.core.scrutinizer import decide_merge_action, run_stage_a, run_stage_b
+from server.core.scrutinizer import (
+    MAX_STAGE_B_DIFF_CHARS,
+    decide_merge_action,
+    run_stage_a,
+    run_stage_b,
+    scrutinize_repo_diff,
+)
 from server.hooks.hook_approve import evaluate_hook_request
 from server.utils.agy_runner import AgyRunner
 from tests.fake_agy_v3 import make_fake_agy_bin
@@ -200,10 +206,59 @@ class TestPreToolUseHookSubprocessAndRules(unittest.TestCase):
                 "deny",
             )
 
-            # Unknown / subagent tools fail closed
+            # Safe in-sandbox subagent primitives allowed; browser/branch/MCP/run_workflow denied
             self.assertEqual(
                 evaluate_hook_request(
-                    {"toolCall": {"name": "invoke_subagent", "args": {}}, "cwd": ws},
+                    {"toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Role": "Worker", "Prompt": "go", "Workspace": "inherit"}}, "cwd": ws},
+                    env=env_pub,
+                )["decision"],
+                "allow",
+            )
+            self.assertEqual(
+                evaluate_hook_request(
+                    {"toolCall": {"name": "invoke_subagent", "args": {"TypeName": "research", "Role": "Reader", "Prompt": "go"}}, "cwd": ws},
+                    env=env_pub,
+                )["decision"],
+                "allow",
+            )
+            self.assertEqual(
+                evaluate_hook_request(
+                    {"toolCall": {"name": "invoke_subagent", "args": {"TypeName": "browser", "Role": "Web", "Prompt": "go"}}, "cwd": ws},
+                    env=env_pub,
+                )["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                evaluate_hook_request(
+                    {"toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Role": "Esc", "Prompt": "go", "Workspace": "branch"}}, "cwd": ws},
+                    env=env_pub,
+                )["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                evaluate_hook_request(
+                    {"toolCall": {"name": "define_subagent", "args": {"Name": "critic", "EnableMCPTools": True}}, "cwd": ws},
+                    env=env_pub,
+                )["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                evaluate_hook_request(
+                    {"toolCall": {"name": "define_subagent", "args": {"Name": "critic", "EnableMCPTools": False}}, "cwd": ws},
+                    env=env_pub,
+                )["decision"],
+                "allow",
+            )
+            self.assertEqual(
+                evaluate_hook_request(
+                    {"toolCall": {"name": "send_message", "args": {"Recipient": "c1", "Message": "done"}}, "cwd": ws},
+                    env=env_pub,
+                )["decision"],
+                "allow",
+            )
+            self.assertEqual(
+                evaluate_hook_request(
+                    {"toolCall": {"name": "run_workflow", "args": {"Script": "print(1)"}}, "cwd": ws},
                     env=env_pub,
                 )["decision"],
                 "deny",
@@ -347,7 +402,7 @@ class TestCommitScrutinizerStageAAndB(unittest.TestCase):
         self.assertEqual(decide_merge_action(m_data, "output", stage_a_passed=True, verdict="reject"), "reject")
         self.assertEqual(decide_merge_action(m_code, "output", stage_a_passed=True, verdict="clean"), "pending_merge")
 
-    def test_sandbox_settings_masks_private_peers_peer_internals_data_and_sibling_runs(self) -> None:
+    def test_sandbox_settings_masks_missions_private_bucket_data_and_opt_in_profile(self) -> None:
         td = Path(tempfile.mkdtemp())
         try:
             cfg = make_test_config(td)
@@ -355,36 +410,92 @@ class TestCommitScrutinizerStageAAndB(unittest.TestCase):
             init_mission(cfg.missions_dir, "priv-b", title="Priv B", network="private_none")
             pub_c = init_mission(cfg.missions_dir, "pub-c", title="Pub C", network="public_only")
 
-            my_run = cfg.runs_tmp_dir / "agy-run-111"
-            other_run = cfg.runs_tmp_dir / "agy-run-222"
+            my_run = cfg.runs_tmp_dir / "public" / "agy-run-111"
+            other_run = cfg.runs_tmp_dir / "public" / "agy-run-222"
             my_run.mkdir(parents=True)
             other_run.mkdir(parents=True)
 
             peers = resolve_readable_peer_outputs(cfg.missions_dir, pub_c)
-            deny_paths = _collect_sandbox_deny_paths(cfg, "pub-c", my_run, peers)
+            peers_dir, shared_dir, snaps, ro_paths = _stage_readonly_context(cfg, pub_c, my_run, peers)
+            self.assertIn("pub-a", snaps)
+            self.assertNotIn("priv-b", snaps)
+            # Peer snapshot has README.md but NEVER .git
+            self.assertTrue((peers_dir / "pub-a" / "README.md").exists())
+            self.assertFalse((peers_dir / "pub-a" / ".git").exists())
+            # profile.md is NOT mounted by default (opt-in mount_shared_profile=False)
+            self.assertTrue((shared_dir / "GEMINI.md").exists())
+            self.assertFalse((shared_dir / "profile.md").exists())
+
+            # Opt-in mount_shared_profile=True mounts profile.md cleanly
+            pub_c_opt = dict(pub_c, isolation=dict(pub_c["isolation"], mount_shared_profile=True))
+            _, shared_opt, _, _ = _stage_readonly_context(cfg, pub_c_opt, my_run, peers)
+            self.assertTrue((shared_opt / "profile.md").exists())
+
+            deny_paths = _collect_sandbox_deny_paths(cfg, "pub-c", my_run, peers, network="public_only")
             settings = _build_sandbox_settings(
                 my_run / "workspace",
                 my_run / "state",
                 my_run / "output",
-                list(peers.values()),
+                ro_paths,
                 deny_paths,
                 network="public_only",
             )
             deny_rules = set(settings["permissions"]["deny"])
-            # Non-allowed sibling mission `priv-b` masked completely
-            self.assertIn(f"read_file({cfg.missions_dir / 'priv-b'})", deny_rules)
-            # Canonical self dir `pub-c` masked completely
-            self.assertIn(f"read_file({cfg.missions_dir / 'pub-c'})", deny_rules)
-            # Allowed peer `pub-a` has workspace/state/mission.json/output/.git masked, but NOT output/
-            self.assertIn(f"read_file({cfg.missions_dir / 'pub-a' / 'state'})", deny_rules)
-            self.assertIn(f"read_file({cfg.missions_dir / 'pub-a' / 'workspace'})", deny_rules)
-            self.assertIn(f"read_file({cfg.missions_dir / 'pub-a' / 'mission.json'})", deny_rules)
-            self.assertIn(f"read_file({cfg.missions_dir / 'pub-a' / 'output' / '.git'})", deny_rules)
-            self.assertNotIn(f"read_file({cfg.missions_dir / 'pub-a' / 'output'})", deny_rules)
-            # Server data dir & concurrent sibling run dir masked
+            # Entire ~/missions/ AND runs_tmp/private/ masked unconditionally (zero TOCTOU!)
+            self.assertIn(f"read_file({cfg.missions_dir})", deny_rules)
+            self.assertIn(f"read_file({cfg.runs_tmp_dir / 'private'})", deny_rules)
             self.assertIn(f"read_file({cfg.db_path.parent})", deny_rules)
             self.assertIn(f"read_file({other_run})", deny_rules)
             self.assertNotIn(f"read_file({my_run})", deny_rules)
+        finally:
+            _rmtree_force(td)
+
+    def test_stage_b_truncation_fails_closed_and_url_grounding_guard(self) -> None:
+        td = Path(tempfile.mkdtemp())
+        try:
+            fake_bin = make_fake_agy_bin(td)
+            cfg = make_test_config(td, agy_bin=fake_bin)
+            runner = AgyRunner(cfg)
+            mission = {
+                "id": "kb",
+                "title": "KB",
+                "merge_policy": {
+                    "workspace": "human_approve",
+                    "state": "auto_if_clean",
+                    "output": "auto_if_clean",
+                    "output_kind": "data_only",
+                    "verify_new_urls_in_transcript": True,
+                },
+            }
+
+            # Oversized diff (>40KB) MUST fail-closed to needs_review without calling Stage B
+            big_diff = RepoDiff(
+                repo_name="output",
+                changes=[FileChange("big.md", "upsert", False, MAX_STAGE_B_DIFF_CHARS + 500)],
+                unified_diff="+" + ("x" * (MAX_STAGE_B_DIFF_CHARS + 500)),
+            )
+            verdict, risk, findings, _s, _m = run_stage_b(cfg, runner, mission, "output", big_diff)
+            self.assertEqual(verdict, "needs_review")
+            self.assertTrue(any("limit" in f.lower() for f in findings))
+
+            # Grounded URL passes auto_merge; fabricated URL escalates to pending_merge
+            ok_diff = RepoDiff(
+                repo_name="output",
+                changes=[FileChange("a.md", "upsert", False, 40)],
+                unified_diff="--- /dev/null\n+++ b/a.md\n@@ -0,0 +1 @@\n+See https://real.example/doc\n",
+            )
+            sr_ok = scrutinize_repo_diff(
+                cfg, runner, mission, "output", ok_diff, {"a.md": b"See https://real.example/doc\n"},
+                observed_urls={"https://real.example/doc"},
+            )
+            self.assertEqual(sr_ok.action, "auto_merge")
+
+            sr_hallucinated = scrutinize_repo_diff(
+                cfg, runner, mission, "output", ok_diff, {"a.md": b"See https://real.example/doc\n"},
+                observed_urls={"https://other.example/page"},
+            )
+            self.assertEqual(sr_hallucinated.action, "pending_merge")
+            self.assertTrue(any("ungrounded" in f.lower() for f in sr_hallucinated.findings))
         finally:
             _rmtree_force(td)
 
