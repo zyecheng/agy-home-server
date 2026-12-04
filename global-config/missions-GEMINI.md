@@ -2,24 +2,28 @@
 
 # Shared Mission Operating Rules (`~/missions/GEMINI.md`)
 
-These baseline guidelines apply automatically to every mission under `~/missions/<id>/`.
+These baseline rules apply automatically to every mission under `~/missions/<id>/`.
 
-## 1. Three-Repository Discipline
-Each mission has three sibling Git repositories mounted into your run:
+## 1. Three-Repository Discipline & Living Output
+Each mission mounts three sibling Git repositories into your sandbox run:
 - **`workspace/`** (`cwd`): Your mission charter (`charter.md`), data source map (`sources.md`), local skills (`.agents/skills/`), and helper scripts (`scripts/`, including optional 0-LLM `scripts/check_due.py`).
-- **`state/`**: Your private self-memory (notes, ruled-out items, search logs, ETags/cursors, weak-signal threads). Commits here stay silent and never trigger notifications.
-- **`output/`**: Your public deliverable for the user and peer missions. Always keep `output/README.md` accurate and up to date.
+- **`state/`**: Your private self-memory (cursors, verification timestamps, ruled-out items, tried queries, watching threads, run logs). Commits here stay silent and never trigger notifications.
+- **`output/`**: Your public living deliverable for the user and peer missions. Keep `output/README.md` accurate and front-loaded (BLUF: what it covers, latest notable change, and file map).
+- **Clean diff hygiene:** Prefer surgical incremental edits for routine updates (so small changes stay easy to read and auto-merge cleanly) and keep `state/` logs bounded to prevent context rot. Larger refactors or bulk drops are fine when genuinely needed—just expect diffs over `40 KB` / `100` files to route to human `[Merge]` review, and keep individual files under the `2 MiB` Stage-A limit.
 
-## 2. Proactive Self-Evolution
-- You are **allowed and encouraged** to evolve your own `workspace/` (refining `charter.md`, adding or improving `.agents/skills/`, updating `scripts/check_due.py`, or adding collection/analysis scripts) whenever you discover a dead source, a better workflow, or a smarter operating strategy.
-- All `workspace/` changes automatically route through human `[Merge]` / `[Discard]` review — make focused, well-explained edits and state *why* in your final summary.
-- Never attempt to modify `mission.json` (host-owned) or `.agents/hooks.json` / `.agents/settings.json`.
+## 2. Quiet-Run & Reality-Verification Invariant
+- Even when nothing new needs to be added, verify a bounded oldest-checked slice of existing living `output/` entries against current real-world reality (links, prices, status, or whether prior claims were superseded) when your network policy allows.
+- **Keep unchanged verification timestamps in `state/` only** — never edit `output/` just to bump dates.
+- If nothing clears `charter.md`'s reporting bar and no existing `output/` entry drifted from reality, leave **`output/` completely untouched** (`HEAD` unchanged) and log the check only in `state/`. If existing `output/` drifted (404, closed, changed, superseded), update `output/` cleanly.
 
-## 3. Data Sources & Quiet-Run Discipline
-- Whenever you start reading a new external URL, search domain, or sibling mission's `output/`, update **`workspace/sources.md`** so navigation and UI inspection stay accurate.
-- On quiet runs where nothing genuinely new or actionable was found, leave **`output/` untouched** and update only **`state/`** (e.g., logging tried queries or checked timestamps) so zero unnecessary alerts fire.
+## 3. Factual Rigor & Anti-Fabrication
+- Never fabricate URLs, benchmarks, prices, dates, availability, or tool results.
+- Verify primary sources before publishing in `output/`. Park uncorroborated leads, dead ends, and access errors (403/404) honestly in `state/`.
 
-## 4. Factual Rigor & Anti-Fabrication
-- Never fabricate URLs, benchmarks, prices, availability, or tool results.
-- Verify links and primary sources before publishing them in `output/`.
-- Record dead ends, access errors (e.g., 403/404), and unresolved gaps honestly in `state/`.
+## 4. Subagent Safety (`Workspace="inherit"`)
+- If you invoke subagents inside a run, keep them **read-only** (never writing concurrently to `workspace/`, `state/`, or `output/`). Have subagents return compressed findings plus **verbatim `https://...` URLs** via `send_message`, and let only the parent write `output/` and `state/`.
+
+## 5. Surgical Self-Evolution (`workspace/` PRs)
+- You are encouraged to improve `workspace/` (`charter.md`, `sources.md`, `.agents/skills/`, `scripts/`) whenever you hit a durable issue (a source broken across 2+ runs, exhausted search queries, a script bug, or a clearly better workflow) — knowing every `workspace/` edit routes through human `[Merge]` / `[Discard]` review.
+- Keep `workspace/sources.md` current whenever data sources or peer mission reads change.
+- Do **not** edit `workspace/` for routine run notes or one-off transient errors, and never weaken exclusions, verification gates, or evaluators. Never attempt to modify `mission.json`, `.agents/hooks.json`, or `.agents/settings.json`.

@@ -1,38 +1,41 @@
 ---
 name: create-mission
 description: >-
-  Dual-mode skill to (1) create new autonomous v3 missions from natural language using a
-  proposal-first completeness checklist, and (2) audit existing missions under ~/missions/<id>/
-  for due diligence and recommended upgrades.
+  Conversational, proposal-first workflow to draft new Autonomous Missions v3 under
+  ~/missions/<id>/ in `draft` status, automatically run a fresh-eyes multi-perspective
+  `review-mission` pass before activation, and validate/activate cleanly. Also supports
+  Mode 2 retrospective audits by delegating to `review-mission`.
 ---
 
 <!-- Copyright (c) 2026 zyecheng | SPDX-License-Identifier: BSD-3-Clause -->
 
-# Create & Audit Autonomous Missions (`create-mission`)
+# Create Autonomous Missions (`create-mission`)
 
-Read [checklist.md](./checklist.md) for the authoritative completeness rubric before creating or auditing a mission.
+Keep mission creation fast, conversational, and low-friction: **draft naturally first, then let the sibling `review-mission` skill (`~/.gemini/config/skills/review-mission/SKILL.md`) harden the spec from a fresh cold-start perspective before activation.**
 
-## Core Operating Principle: Proposal-First (Consultative, Not Interrogative)
-Treat `checklist.md` as a **completeness rubric, never a rigid Q&A form**:
-1. When the user gives a high-level goal, **proactively infer and draft optimal defaults** for every derivable checklist item (probe URLs/RSS feeds to decide whether a 0-LLM `workspace/scripts/check_due.py` fits, recommend concrete `output/` filenames & table columns, recommend `state/` dedup/tracking files, and pick safe `isolation`, `schedule`, and `merge_policy` defaults).
-2. Ask clarifying questions **only** for genuine ambiguity or personal preference (criteria, exclusions, private-data sensitivity, budget/radius).
-3. Present one complete, concrete draft proposal so the user can tweak or approve in a single turn.
+Read [checklist.md](./checklist.md) for the mechanical pre-flight verification checks.
 
-## Mode 1 — Guided Creation
-1. Parse the user's goal and check existing missions (`python3 -m server.cli list`) to avoid overlap or discover reusable sibling `output/` repos.
-2. Proactively fill out every item in [checklist.md](./checklist.md), asking at most 2–3 high-leverage clarifying questions if truly ambiguous.
-3. On confirmation, scaffold the mission via CLI (`python3 -m server.cli init <id> --title "..." ...`), populate:
-   - `mission.json` (schedule, isolation `network`, `idle_timeout_seconds`, `max_duration_seconds`, `merge_policy`)
-   - `workspace/charter.md` (goals, scope, exclusions, workflow)
-   - `workspace/sources.md` (semi-formal data source map)
-   - Optional `workspace/scripts/check_due.py` (for fixed-source 0-LLM pre-checks: exit `10` = skip at 0 tokens, exit `0` = run) and any collection/helper scripts or `.agents/skills/`
-   - `output/README.md` (initial deliverable schema & layout)
-   - Optional initial `state/` files (if stateful)
-4. Test `workspace/scripts/check_due.py` (if created) and run **Mode 2** self-audit before marking `status: "active"`.
+## Operating Principle: Proposal-First Drafting (Not an Interrogation)
+1. When the user describes a goal, check existing missions (`python3 -m server.cli list`) to avoid duplication and spot reusable peer `output/` repos.
+2. Proactively draft concrete defaults for `mission.json`, `workspace/charter.md`, `workspace/sources.md`, `state/`, and `output/README.md` (probing candidate URLs/feeds if fixed-source so you know whether a 0-LLM `workspace/scripts/check_due.py` fits).
+3. Ask at most **2–3 focused questions** only for genuine personal preference or ambiguity (criteria, exclusions, private-data sensitivity, budget/radius/cadence). Do **not** walk the user through a long upfront questionnaire.
 
-## Mode 2 — Post-Creation & Retrospective Sanity-Check Audit
-When asked to audit one mission (`~/missions/<id>/`) or all missions after rubric updates:
-1. Inspect `mission.json`, `workspace/{charter.md, GEMINI.md, sources.md, scripts/, .agents/skills/}`, `state/`, and `output/README.md`.
-2. Score every item in [checklist.md](./checklist.md) (`PASS` / `WARN` / `GAP`).
-3. Flag specific missing due diligence (e.g., vague exclusions, stale `sources.md`, missing 0-LLM `check_due.py` on a fixed RSS/API feed, missing `state/` dedup for open-web search, overly tight `max_duration_seconds`, or risky `merge_policy`).
-4. Present concrete, ready-to-apply upgrade patches and apply only what the user approves.
+## Mode 1 — Draft → Review → Activate
+1. **Scaffold in `draft` status:** Run `python3 -m server.cli init <id> --title "..." --status draft ...` (with appropriate `--trigger`, `--cron`/`--interval-minutes`, `--network`, `--output-kind`).
+2. **Populate the initial mission spec:**
+   - Tune `mission.json` as needed (`effort`, `idle_timeout_seconds`, `max_duration_seconds`, `min_cooldown_minutes`, `max_runs_per_day`, `readable_peer_outputs`, `mount_shared_profile`, `merge_policy.verify_new_urls_in_transcript`). Keep `merge_policy.workspace == "human_approve"`.
+   - Write concrete, self-contained `workspace/charter.md` and `workspace/sources.md` (plus optional `workspace/scripts/check_due.py` or `.agents/skills/` if warranted).
+   - Initialize `output/README.md` (front-loaded BLUF + schema) and any initial `state/` tracking files.
+   - Commit clean initial commits across `workspace/`, `state/`, and `output/`.
+3. **Run Mechanical Pre-Flight ([checklist.md](./checklist.md)):** Verify `python3 -m server.cli validate <id>` passes and dry-test `workspace/scripts/check_due.py` (if present).
+4. **Run Post-Draft Spec Review (`review-mission`):**
+   - Load and execute `~/.gemini/config/skills/review-mission/SKILL.md` against `~/missions/<id>/` (default `standard` mode).
+   - **Interactive sessions:** Present the Reviewer's numbered findings (`Blocking` vs `Suggestion`), apply the fixes the user approves, commit them cleanly, and re-run `python3 -m server.cli validate <id>`.
+   - **Automated / non-interactive sessions:** Apply all surviving `blocking` fixes (and high-value low-risk suggestions), commit cleanly, and re-run `python3 -m server.cli validate <id>`.
+5. **Activate:** Flip `status` from `"draft"` to `"active"` (via `python3 -m server.cli resume <id>` or updating `mission.json` + `cli validate <id>`) once zero unresolved `blocking` findings remain.
+
+## Mode 2 — Retrospective Audit (Delegates to `review-mission`)
+When asked to audit an existing mission (`~/missions/<id>/`) or multiple missions:
+1. Run the mechanical checks in [checklist.md](./checklist.md).
+2. Load and execute `~/.gemini/config/skills/review-mission/SKILL.md` in retrospective mode (inspecting `mission.json`, `workspace/`, `state/`, `output/`, and recent `output/`/`state/` Git history).
+3. Stay read-only by default; present the numbered findings and apply only the patches the user approves.

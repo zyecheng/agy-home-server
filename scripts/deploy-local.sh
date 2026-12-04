@@ -79,8 +79,7 @@ sudo install -d -o "$SERVICE_USER" -g "$SERVICE_USER" \
     "$TARGET_DIR" \
     "$MISSIONS_DIR" \
     "$ALPHA_DIR/.agents/skills/manage-missions" \
-    "$GEMINI_CFG/skills/create-mission" \
-    "$GEMINI_CFG/skills/commit-audit"
+    "$GEMINI_CFG/skills"
 
 sudo install -d -m 700 -o "$SERVICE_USER" -g "$SERVICE_USER" \
     "$TARGET_DIR/data" \
@@ -130,12 +129,14 @@ install_rewritten() {
 
 echo "Syncing global hooks, skills, shared rules, AppArmor profile, and systemd units..."
 install_rewritten "$TARGET_DIR/global-config/hooks.json" "$GEMINI_CFG/hooks.json" "$SERVICE_USER"
-sudo install -m 644 -o "$SERVICE_USER" -g "$SERVICE_USER" \
-    "$TARGET_DIR/global-config/skills/create-mission/SKILL.md" "$GEMINI_CFG/skills/create-mission/SKILL.md"
-sudo install -m 644 -o "$SERVICE_USER" -g "$SERVICE_USER" \
-    "$TARGET_DIR/global-config/skills/create-mission/checklist.md" "$GEMINI_CFG/skills/create-mission/checklist.md"
-sudo install -m 644 -o "$SERVICE_USER" -g "$SERVICE_USER" \
-    "$TARGET_DIR/global-config/skills/commit-audit/SKILL.md" "$GEMINI_CFG/skills/commit-audit/SKILL.md"
+for skill_dir in "$TARGET_DIR/global-config/skills"/*/; do
+    [[ -d "$skill_dir" ]] || continue
+    skill_name="$(basename "$skill_dir")"
+    sudo rm -rf "$GEMINI_CFG/skills/$skill_name"
+    sudo cp -r "${skill_dir%/}" "$GEMINI_CFG/skills/$skill_name"
+    sudo chown -R "$SERVICE_USER:$SERVICE_USER" "$GEMINI_CFG/skills/$skill_name"
+    sudo chmod -R u+rwX,go+rX,go-w "$GEMINI_CFG/skills/$skill_name"
+done
 sudo install -m 644 -o "$SERVICE_USER" -g "$SERVICE_USER" \
     "$TARGET_DIR/global-config/missions-GEMINI.md" "$MISSIONS_DIR/GEMINI.md"
 sudo install -m 644 -o "$SERVICE_USER" -g "$SERVICE_USER" \

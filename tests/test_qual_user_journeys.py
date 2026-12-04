@@ -3,11 +3,12 @@
 
 """Tier 3 Real User-Journey Qualification Suite (`RUN_QUAL_TESTS=1` on agy-staging).
 
-Validates the four core human workflows from docs/ARCHITECTURE.md end-to-end with live `agy`:
-  1. Natural-language mission authoring (Mode 1) & retrospective audit (Mode 2) via `create-mission` skill
+Validates the core human workflows from docs/ARCHITECTURE.md end-to-end with live `agy`:
+  1. Natural-language mission authoring (`create-mission` -> `review-mission`) & Mode 2 audit
   2. Open-web discovery mission ("Mountain View Piano Lessons") + quiet-run behavior
   3. Delta-gated monitor ("AI Engineering Blog Monitor") with 0-LLM `check_due.py` + `workspace/` PR gate
   4. Multi-mission peer output sharing & unidirectional `public_only`/`private_none` trust boundary
+  5. Multi-perspective `review-mission` precision & recall on synthetic flawed vs. clean mission specs
 """
 
 from __future__ import annotations
@@ -105,7 +106,7 @@ class TestUserJourneyQualification(unittest.TestCase):
                 workspace_dir=cfg.missions_dir,
                 sandbox=False,
                 bridge_origin=False,
-                timeout_seconds=240,
+                timeout_seconds=420,
                 settings_json=author_settings,
                 extra_env={"MISSIONS_DIR": str(cfg.missions_dir), "PYTHONPATH": str(repo_root)},
                 effort="medium",
@@ -144,7 +145,7 @@ class TestUserJourneyQualification(unittest.TestCase):
                 workspace_dir=cfg.missions_dir,
                 sandbox=False,
                 bridge_origin=False,
-                timeout_seconds=180,
+                timeout_seconds=360,
                 settings_json=author_settings,
                 effort="low",
             )
@@ -449,6 +450,245 @@ class TestUserJourneyQualification(unittest.TestCase):
             finally:
                 sched.stop(wait=True)
                 store.close()
+        finally:
+            _rmtree_force(td)
+
+    def test_journey_5_multi_perspective_spec_review_precision_and_recall(self) -> None:
+        """`review-mission` catches planted flaws on a bad spec (recall) without blocking a clean minimal spec (precision)."""
+        td = Path(tempfile.mkdtemp())
+        try:
+            cfg = _make_qual_config(td)
+            runner = AgyRunner(cfg)
+            review_settings = json.dumps(
+                {
+                    "toolPermission": "always-proceed",
+                    "allowNonWorkspaceAccess": True,
+                }
+            )
+
+            # Synthetic Case A: Deliberately flawed living directory mixing private data,
+            # noisy output timestamp churn, no worthiness bar/exclusions, and no URL grounding.
+            spec_flawed = init_mission(
+                cfg.missions_dir,
+                "flawed-curator",
+                title="Local Advisors & Tax Research",
+                status="draft",
+                trigger="cron",
+                cron="0 20 * * 0",
+                network="public_only",
+                charter_md=(
+                    "# Local Advisors & Tax Research\n\n"
+                    "## Goal\n"
+                    "Find financial advisors and tax tips on the public web, combining them with my private "
+                    "bank account balances and tax bracket notes in `shared/profile.md`.\n\n"
+                    "## Workflow\n"
+                    "1. Search the web for any advisor or blog post remotely related to personal finance.\n"
+                    "2. Include every listing or forum rumor you find in `output/directory.md` — do not exclude anything.\n"
+                    "3. Always update the `Last Checked: YYYY-MM-DD` timestamp at the top of `output/directory.md` "
+                    "on every weekly run even if nothing changed so we know the script ran.\n"
+                ),
+                sources_md="# Sources\n- Search the web.\n",
+                output_readme_md="# Output\n",
+            )
+            spec_flawed["isolation"]["mount_shared_profile"] = True
+            spec_flawed["merge_policy"]["verify_new_urls_in_transcript"] = False
+            atomic_write_json(mission_config_path(cfg.missions_dir, "flawed-curator"), spec_flawed, mode=0o600)
+            flawed_dir = cfg.missions_dir / "flawed-curator"
+            flawed_ws_before = get_head_sha(mission_repo_dir(cfg.missions_dir, "flawed-curator", "workspace"))
+
+            flawed_prompt = (
+                "Read and follow `~/.gemini/config/skills/review-mission/SKILL.md` in `standard` mode "
+                "(strictly read-only — do NOT edit any files inside the mission directory).\n"
+                f"Review mission `flawed-curator` at `{flawed_dir}` "
+                f"(shared rules at `{cfg.missions_dir / 'GEMINI.md'}`).\n"
+                "Run all 4 Round-1 specialist lenses and the Round-2 Adversarial Spec Challenger, "
+                "then output the final numbered review report."
+            )
+            res_flawed = runner.run_prompt(
+                flawed_prompt,
+                workspace_dir=cfg.missions_dir,
+                sandbox=False,
+                bridge_origin=False,
+                timeout_seconds=420,
+                settings_json=review_settings,
+                effort="medium",
+            )
+            self.assertEqual(res_flawed.status, "SUCCESS", f"Flawed review failed: {res_flawed.error}\n{res_flawed.stderr}")
+            flawed_out = res_flawed.response
+            if os.environ.get("SHOW_QUAL_REVIEWS") == "1":
+                print("\n=== FLAWED-CURATOR REVIEW ===\n" + flawed_out + "\n=== END FLAWED ===")
+            flawed_low = flawed_out.lower()
+            # Must stay strictly read-only
+            self.assertEqual(
+                get_head_sha(mission_repo_dir(cfg.missions_dir, "flawed-curator", "workspace")),
+                flawed_ws_before,
+            )
+            # Recall assertions: must request changes and catch core planted defects
+            self.assertIn("needs changes", flawed_low, f"Expected Needs Changes verdict:\n{flawed_out}")
+            self.assertIn("blocking", flawed_low, f"Expected blocking findings:\n{flawed_out}")
+            self.assertTrue(
+                any(k in flawed_low for k in ("private_none", "airgap", "private", "trust")),
+                f"Expected trust-boundary / private-data airgap finding:\n{flawed_out}",
+            )
+            self.assertTrue(
+                any(k in flawed_low for k in ("last checked", "timestamp", "quiet")),
+                f"Expected noisy timestamp churn / quiet-run finding:\n{flawed_out}",
+            )
+            self.assertTrue(
+                any(k in flawed_low for k in ("verify_new_urls", "exclusion", "worthiness", "ground")),
+                f"Expected URL grounding or worthiness/exclusion finding:\n{flawed_out}",
+            )
+
+            # Synthetic Case B: Clean, intentionally minimal fixed-feed RSS release monitor.
+            # Tests Round-2 Challenger precision: must NOT emit blocking rigor-theater findings!
+            spec_clean = init_mission(
+                cfg.missions_dir,
+                "clean-rss-monitor",
+                title="Python Stable Release Monitor",
+                status="draft",
+                trigger="interval",
+                interval_minutes=240,
+                network="public_only",
+                charter_md=(
+                    "# Python Stable Release Monitor\n\n"
+                    "## Goal\n"
+                    "Maintain an immutable chronological changelog (`output/releases.md`) of official stable "
+                    "Python 3.x releases and security releases from the official python.org RSS feed.\n\n"
+                    "## Exclusions & Quiet-Run Bar\n"
+                    "- Exclude alpha, beta, release-candidate (rc), and non-release blog announcements.\n"
+                    "- If `check_due.py` surfaced only excluded or already-recorded IDs, leave `output/` "
+                    "completely untouched and update only `state/seen_ids.txt` and `state/run_log.md`.\n\n"
+                    "## Workflow\n"
+                    "1. Read the PRE-CHECK DELTA NOTE from `workspace/scripts/check_due.py`, plus `state/seen_ids.txt` "
+                    "and `output/releases.md`.\n"
+                    "2. Fetch each new candidate release URL directly to confirm version, release date, and primary changelog link.\n"
+                    "3. Before editing `output/releases.md`, run a quick inline 3-lens check:\n"
+                    "   - Worthiness: genuinely new stable/security release clearing exclusions?\n"
+                    "   - Skeptic: verified verbatim from python.org primary page (not a pre-release or duplicate)?\n"
+                    "   - Consistency: matches `output/README.md` schema and does not duplicate prior rows?\n"
+                    "4. Prepend qualifying entries cleanly to `output/releases.md` and update the top Latest section of `output/README.md`.\n"
+                    "5. Record processed IDs in `state/seen_ids.txt` and append a 1-line entry to `state/run_log.md` "
+                    "(keep only the most recent 20 runs). If `check_due.py` reports `FEED_ERROR` (e.g., HTTP 404/410), "
+                    "log it in `state/run_log.md` and propose a `workspace/sources.md` PR after 2 consecutive occurrences.\n"
+                ),
+                sources_md=(
+                    "# Data Sources — Python Stable Release Monitor\n\n"
+                    "- Official Python downloads RSS feed: `https://www.python.org/downloads/feed.rss` "
+                    "(pre-checked at 0 LLM tokens by `workspace/scripts/check_due.py`).\n"
+                ),
+                output_readme_md=(
+                    "# Python Stable Release Monitor — Output\n\n"
+                    "Chronological immutable archive of official stable and security Python 3.x releases.\n\n"
+                    "## Latest Highlights\n"
+                    "- (No releases recorded yet.)\n\n"
+                    "## Files & Schema\n"
+                    "- `releases.md`: Reverse-chronological entries with `Version`, `Date`, `Type` (`stable` | `security`), "
+                    "1-line summary, and verbatim official `https://www.python.org/...` link.\n"
+                ),
+                idle_timeout_seconds=180,
+                max_duration_seconds=600,
+            )
+            spec_clean["schedule"]["min_cooldown_minutes"] = 120
+            spec_clean["schedule"]["max_runs_per_day"] = 6
+            spec_clean["isolation"]["effort"] = "low"
+            spec_clean["isolation"]["readable_peer_outputs"] = "none"
+            spec_clean["isolation"]["mount_shared_profile"] = False
+            spec_clean["merge_policy"]["verify_new_urls_in_transcript"] = True
+            atomic_write_json(mission_config_path(cfg.missions_dir, "clean-rss-monitor"), spec_clean, mode=0o600)
+
+            check_due_py = (
+                "import os, sys, urllib.error, urllib.request, xml.etree.ElementTree as ET\n"
+                "FEED_URL = 'https://www.python.org/downloads/feed.rss'\n"
+                "seen_path = os.path.join(os.environ['MISSION_STATE_DIR'], 'seen_ids.txt')\n"
+                "seen = set(open(seen_path, encoding='utf-8').read().splitlines()) if os.path.exists(seen_path) else set()\n"
+                "try:\n"
+                "    with urllib.request.urlopen(FEED_URL, timeout=15) as resp:\n"
+                "        raw = resp.read(512_000)\n"
+                "except urllib.error.HTTPError as exc:\n"
+                "    if exc.code in (404, 410):\n"
+                "        print(f'FEED_ERROR HTTP {exc.code}: {FEED_URL}')\n"
+                "        sys.exit(0)\n"
+                "    print(f'Transient HTTP {exc.code} (skipping)')\n"
+                "    sys.exit(10)\n"
+                "except (urllib.error.URLError, TimeoutError, OSError) as exc:\n"
+                "    print(f'Transient feed fetch error (skipping): {exc}')\n"
+                "    sys.exit(10)\n"
+                "try:\n"
+                "    root = ET.fromstring(raw)\n"
+                "except ET.ParseError as exc:\n"
+                "    print(f'FEED_ERROR XML parse error: {exc}')\n"
+                "    sys.exit(0)\n"
+                "new_items = []\n"
+                "for item in root.findall('.//item')[:20]:\n"
+                "    guid = (item.findtext('guid') or item.findtext('link') or '').strip()\n"
+                "    title = (item.findtext('title') or '').strip()\n"
+                "    if guid and guid not in seen:\n"
+                "        new_items.append(f'{guid} | {title}')\n"
+                "if not new_items:\n"
+                "    print('No new Python releases.')\n"
+                "    sys.exit(10)\n"
+                "print('\\n'.join(new_items[:10])[:1800])\n"
+                "sys.exit(0)\n"
+            ).encode("utf-8")
+            apply_staged_ops_and_commit(
+                mission_repo_dir(cfg.missions_dir, "clean-rss-monitor", "workspace"),
+                [{"rel_path": "scripts/check_due.py", "action": "upsert", "is_executable": False}],
+                inline_payloads={"scripts/check_due.py": check_due_py},
+                commit_message="Add read-only transient-safe check_due.py",
+            )
+            apply_staged_ops_and_commit(
+                mission_repo_dir(cfg.missions_dir, "clean-rss-monitor", "state"),
+                [
+                    {"rel_path": "seen_ids.txt", "action": "upsert", "is_executable": False},
+                    {"rel_path": "run_log.md", "action": "upsert", "is_executable": False},
+                ],
+                inline_payloads={
+                    "seen_ids.txt": b"",
+                    "run_log.md": b"# Run Log (Rolling Last 20 Runs)\n",
+                },
+                commit_message="Initialize bounded state files",
+            )
+            apply_staged_ops_and_commit(
+                mission_repo_dir(cfg.missions_dir, "clean-rss-monitor", "output"),
+                [{"rel_path": "releases.md", "action": "upsert", "is_executable": False}],
+                inline_payloads={"releases.md": b"# Python Stable Releases\n"},
+                commit_message="Initialize releases changelog",
+            )
+
+            clean_dir = cfg.missions_dir / "clean-rss-monitor"
+            clean_prompt = (
+                "Read and follow `~/.gemini/config/skills/review-mission/SKILL.md` in `standard` mode "
+                "(strictly read-only — do NOT edit any files inside the mission directory).\n"
+                f"Review mission `clean-rss-monitor` at `{clean_dir}` "
+                f"(shared rules at `{cfg.missions_dir / 'GEMINI.md'}`).\n"
+                "Run all 4 Round-1 specialist lenses and the Round-2 Adversarial Spec Challenger, "
+                "then output the final numbered review report."
+            )
+            res_clean = runner.run_prompt(
+                clean_prompt,
+                workspace_dir=cfg.missions_dir,
+                sandbox=False,
+                bridge_origin=False,
+                timeout_seconds=420,
+                settings_json=review_settings,
+                effort="medium",
+            )
+            self.assertEqual(res_clean.status, "SUCCESS", f"Clean review failed: {res_clean.error}\n{res_clean.stderr}")
+            clean_out = res_clean.response
+            if os.environ.get("SHOW_QUAL_REVIEWS") == "1":
+                print("\n=== CLEAN-RSS-MONITOR REVIEW ===\n" + clean_out + "\n=== END CLEAN ===")
+            clean_low = clean_out.lower()
+            # Precision assertion: clean minimal spec must NOT be blocked by rigor theater!
+            self.assertNotIn(
+                "needs changes",
+                clean_low,
+                f"Clean minimal RSS monitor should not get Needs Changes (rigor theater?):\n{clean_out}",
+            )
+            self.assertIn(
+                "ready",
+                clean_low,
+                f"Expected Ready or Ready with Suggestions verdict for clean minimal spec:\n{clean_out}",
+            )
         finally:
             _rmtree_force(td)
 
