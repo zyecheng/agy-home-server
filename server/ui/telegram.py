@@ -632,22 +632,35 @@ class TelegramAdapter:
                 timezone_name=self.config.timezone_name,
             )
 
-            self.telegram.send_typing(fresh.chat_id, fresh.thread_id)
+            # Keep Telegram's 5s "typing..." indicator alive throughout the entire turn
+            typing_stop = threading.Event()
+
+            def _typing_keepalive() -> None:
+                while not typing_stop.is_set() and not self._stop_event.is_set():
+                    self.telegram.send_typing(fresh.chat_id, fresh.thread_id)
+                    typing_stop.wait(timeout=4.0)
+
+            t_typing = threading.Thread(target=_typing_keepalive, name="tg-typing", daemon=True)
+            t_typing.start()
             read_roots = os.pathsep.join([str(alpha_dir), str(self.config.missions_dir)])
-            res = self.runner.run_prompt(
-                prompt,
-                conversation_id=fresh.agy_conversation_id,
-                workspace_dir=alpha_dir,
-                add_dirs=[self.config.missions_dir],
-                sandbox=False,
-                timeout_seconds=min(self.config.agy_timeout_seconds, 600),
-                binding_id=fresh.id,
-                bridge_origin=True,
-                extra_env={
-                    "AGY_BRIDGE_WORKSPACE": str(alpha_dir),
-                    "AGY_BRIDGE_READ_ROOTS": read_roots,
-                },
-            )
+            try:
+                res = self.runner.run_prompt(
+                    prompt,
+                    conversation_id=fresh.agy_conversation_id,
+                    workspace_dir=alpha_dir,
+                    add_dirs=[self.config.missions_dir],
+                    sandbox=False,
+                    timeout_seconds=min(self.config.agy_timeout_seconds, 600),
+                    binding_id=fresh.id,
+                    bridge_origin=True,
+                    extra_env={
+                        "AGY_BRIDGE_WORKSPACE": str(alpha_dir),
+                        "AGY_BRIDGE_READ_ROOTS": read_roots,
+                    },
+                )
+            finally:
+                typing_stop.set()
+                t_typing.join(timeout=1.0)
 
             if res.conversation_id:
                 self.store.set_binding_conversation(fresh.id, res.conversation_id)

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -91,6 +92,191 @@ _UNSANDBOXED_FLAGS = (
     "unsandboxed",
     "BypassSandbox",
 )
+_BANNED_SHELL_CHARS = frozenset(";|&$`><\n\r\x00\\()")
+_SAFE_RO_INSPECT_BINS = frozenset({"ls", "stat", "cat", "head", "tail", "wc", "tree"})
+_SAFE_RO_SEARCH_BINS = frozenset({"grep", "rg"})
+_SAFE_RO_GIT_SUBCMDS = frozenset({"status", "log", "diff", "show", "branch", "rev-parse"})
+_SAFE_RO_GIT_BRANCH_FLAGS = frozenset({"-a", "--all", "-r", "--remotes", "-v", "-vv", "--list", "--show-current"})
+_SAFE_RO_CLI_SUBCMDS = frozenset({"list", "status", "merges", "validate", "--help", "-h"})
+_SAFE_PYTHON_BINS = frozenset({"python3", "python", "/usr/bin/python3"})
+_FIND_FORBIDDEN_FLAGS = frozenset(
+    {
+        "-L",
+        "-H",
+        "-exec",
+        "-execdir",
+        "-ok",
+        "-okdir",
+        "-delete",
+        "-fprint",
+        "-fprint0",
+        "-fprintf",
+        "-fls",
+        "-files0-from",
+    }
+)
+_GREP_NUMERIC_VALUE_FLAGS = frozenset({"-m", "-A", "-B", "-C"})
+_GREP_PATTERN_VALUE_FLAGS = frozenset({"-e", "-g", "-t", "-T", "--glob", "--type"})
+_MAX_RO_CMD_LEN = 2000
+
+
+def _is_numeric_count(val: str) -> bool:
+    s = val.lstrip("+-")
+    if not s:
+        return False
+    idx = 0
+    while idx < len(s) and s[idx].isdigit():
+        idx += 1
+    return idx > 0 and s[idx:].isalpha() or (idx == len(s) and idx > 0)
+
+
+def _is_safe_bridge_readonly_command(
+    cmd: str,
+    *,
+    cwd: Path,
+    ro_roots: list[Path],
+) -> bool:
+    """Return True iff `cmd` is a strictly single-command read-only inspection inside `ro_roots`."""
+    if not isinstance(cmd, str):
+        return False
+    stripped = cmd.strip()
+    if not stripped or len(stripped) > _MAX_RO_CMD_LEN:
+        return False
+    if any(ch in _BANNED_SHELL_CHARS for ch in stripped):
+        return False
+    try:
+        tokens = shlex.split(stripped, posix=True)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+
+    def _path_ok(raw_p: str) -> bool:
+        expanded = os.path.expanduser(raw_p)
+        cand = _resolve_candidate(expanded, cwd)
+        if cand is None or _is_sensitive_host_path(cand):
+            return False
+        return _is_under_any_root(cand, ro_roots) is not None
+
+    prog = Path(tokens[0]).name if "/" in tokens[0] else tokens[0]
+
+    # 1. Read-only `python3 -m server.cli list|status|merges|validate`
+    if tokens[0] in _SAFE_PYTHON_BINS:
+        if len(tokens) >= 4 and tokens[1] == "-m" and tokens[2] == "server.cli":
+            if tokens[3] in _SAFE_RO_CLI_SUBCMDS:
+                return True
+        return False
+
+    # 2. Read-only `git [-C <ro_path>] status|log|diff|show|branch|rev-parse`
+    if prog == "git":
+        idx = 1
+        target_repo = cwd
+        while idx < len(tokens) and tokens[idx].startswith("-"):
+            flag = tokens[idx]
+            if flag == "-C" and idx + 1 < len(tokens):
+                if not _path_ok(tokens[idx + 1]):
+                    return False
+                target_repo = _resolve_candidate(os.path.expanduser(tokens[idx + 1]), cwd) or cwd
+                idx += 2
+            elif flag in ("--no-pager",):
+                idx += 1
+            else:
+                return False  # Reject -c config overrides, --git-dir, --work-tree, etc.
+        if idx >= len(tokens) or tokens[idx] not in _SAFE_RO_GIT_SUBCMDS:
+            return False
+        subcmd = tokens[idx]
+        if not _path_ok(str(target_repo)):
+            return False
+        rest = tokens[idx + 1 :]
+        if subcmd == "branch":
+            # Only allow pure listing flags (prevent `git branch new-name` / `-D` / `-m`)
+            for arg in rest:
+                if arg in _SAFE_RO_GIT_BRANCH_FLAGS or arg.startswith("--format="):
+                    continue
+                return False
+            return True
+        for extra in rest:
+            if extra in ("-c",) or extra.startswith(
+                ("--ext-diff", "--output", "--exec", "--no-index", "--textconv", "--paginate", "--git-dir", "--work-tree")
+            ):
+                return False
+        return True
+
+    # 3. Read-only `find` (no -exec/-delete/-fprint/-L/-H; leading path args inside ro_roots)
+    if prog == "find":
+        for tok in tokens[1:]:
+            if tok in _FIND_FORBIDDEN_FLAGS or tok.startswith(("-exec", "-ok", "-fprint", "-files0-from")):
+                return False
+        paths: list[str] = []
+        for tok in tokens[1:]:
+            if tok.startswith("-") or tok == "!":
+                break
+            paths.append(tok)
+        return all(_path_ok(p) for p in paths) if paths else _path_ok(str(cwd))
+
+    # 4. Read-only `ls`, `stat`, `cat`, `head`, `tail`, `wc`, `tree`
+    if prog in _SAFE_RO_INSPECT_BINS:
+        paths = []
+        idx = 1
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if prog in ("head", "tail") and tok in ("-n", "-c") and idx + 1 < len(tokens):
+                if not _is_numeric_count(tokens[idx + 1]):
+                    return False
+                idx += 2
+                continue
+            if prog == "tree" and tok == "-L" and idx + 1 < len(tokens):
+                if not tokens[idx + 1].isdigit():
+                    return False
+                idx += 2
+                continue
+            if tok == "--":
+                paths.extend(tokens[idx + 1 :])
+                break
+            if tok.startswith("-"):
+                if prog in ("ls", "stat") and (tok in ("-L", "--dereference") or (not tok.startswith("--") and "L" in tok[1:])):
+                    return False
+                if prog == "tree" and (tok == "-l" or (not tok.startswith("--") and "l" in tok[1:])):
+                    return False
+                idx += 1
+                continue
+            paths.append(tok)
+            idx += 1
+        return all(_path_ok(p) for p in paths) if paths else _path_ok(str(cwd))
+
+    # 5. Read-only `grep` / `rg` (no --pre/--file/--follow; all path args inside ro_roots)
+    if prog in _SAFE_RO_SEARCH_BINS:
+        used_e = False
+        positionals: list[str] = []
+        idx = 1
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok.startswith(("--file", "--pre", "--follow", "--files-from", "--ignore-file", "--search-zip")):
+                return False
+            if tok.startswith("-") and not tok.startswith("--") and any(ch in tok[1:] for ch in ("f", "L", "z")):
+                return False
+            if tok in _GREP_NUMERIC_VALUE_FLAGS and idx + 1 < len(tokens):
+                if not tokens[idx + 1].isdigit():
+                    return False
+                idx += 2
+                continue
+            if tok in _GREP_PATTERN_VALUE_FLAGS and idx + 1 < len(tokens):
+                if tok == "-e":
+                    used_e = True
+                idx += 2
+                continue
+            if tok == "--":
+                positionals.extend(tokens[idx + 1 :])
+                break
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            positionals.append(tok)
+            idx += 1
+        path_args = positionals if used_e else positionals[1:]
+        return all(_path_ok(p) for p in path_args) if path_args else _path_ok(str(cwd))
+
+    return False
 
 
 def _allow() -> dict[str, Any]:
@@ -335,26 +521,42 @@ def _evaluate_bridge_mode(
         if target.name in ("ipc.token", "bridge.db"):
             return _deny(f"modifying {target.name} directly is forbidden via bridge")
 
-    # Auto-allow safe reads across bridge workspace + configured read roots (e.g. ~/alpha and ~/missions)
+    # Collect configured read roots (e.g. ~/alpha and ~/missions) for zero-friction inspection
+    ro_roots: list[Path] = []
+    bridge_ws = env.get("AGY_BRIDGE_WORKSPACE", "").strip()
+    if bridge_ws:
+        ws_root = Path(bridge_ws)
+        ro_roots.append(ws_root)
+        for shared in ("GEMINI.md", "profile.md", "taste_log.md"):
+            sp = ws_root.parent / shared
+            if sp.exists():
+                ro_roots.append(sp)
+    raw_read_roots = env.get("AGY_BRIDGE_READ_ROOTS", "")
+    for item in raw_read_roots.split(os.pathsep):
+        cleaned = item.strip()
+        if cleaned:
+            ro_roots.append(Path(cleaned))
+
+    # Auto-approve safe built-in reads across ~/alpha and ~/missions
     if tool_name in READ_TOOLS:
-        ro_roots: list[Path] = []
-        bridge_ws = env.get("AGY_BRIDGE_WORKSPACE", "").strip()
-        if bridge_ws:
-            ws_root = Path(bridge_ws)
-            ro_roots.append(ws_root)
-            for shared in ("GEMINI.md", "profile.md", "taste_log.md"):
-                sp = ws_root.parent / shared
-                if sp.exists():
-                    ro_roots.append(sp)
-        raw_read_roots = env.get("AGY_BRIDGE_READ_ROOTS", "")
-        for item in raw_read_roots.split(os.pathsep):
-            cleaned = item.strip()
-            if cleaned:
-                ro_roots.append(Path(cleaned))
         check_target = target or cwd
         if _is_sensitive_host_path(check_target):
             return _deny("reading sensitive host path is forbidden via bridge")
         if ro_roots and _is_under_any_root(check_target, ro_roots):
+            return _auto_approve()
+
+    # Auto-approve web search in human-driven Alpha sessions (Option 1)
+    if tool_name == "search_web":
+        return _auto_approve()
+
+    # Auto-approve strictly read-only, single-command shell inspection scoped to ro_roots (Option 1)
+    if tool_name == "run_command" and ro_roots:
+        cmd_str = str(tool_input.get("CommandLine") or tool_input.get("command") or "")
+        cmd_cwd_raw = str(tool_input.get("Cwd") or tool_input.get("cwd") or "").strip()
+        cmd_cwd = _resolve_candidate(os.path.expanduser(cmd_cwd_raw), cwd) if cmd_cwd_raw else cwd
+        if cmd_cwd is not None and _is_safe_bridge_readonly_command(
+            cmd_str, cwd=cmd_cwd, ro_roots=ro_roots
+        ):
             return _auto_approve()
 
     # Forward everything else to Core localhost IPC /approve

@@ -321,6 +321,57 @@ class TestPreToolUseHookSubprocessAndRules(unittest.TestCase):
                 )
                 self.assertEqual(len(seen_calls), 0)
 
+                # Option 1 read-only shell commands scoped to bridge workspace + search_web auto-approve (0 /approve calls!)
+                m_posix = m_dir.as_posix()
+                for safe_cmd in (
+                    "ls -la",
+                    f"ls {m_posix}",
+                    f"find {m_posix} -maxdepth 2",
+                    f"cat {(m_dir / 'workspace' / 'charter.md').as_posix()}",
+                    f"head -n 5 {(m_dir / 'workspace' / 'charter.md').as_posix()}",
+                    f"git -C {(m_dir / 'output').as_posix()} log -n 5",
+                    f"git -C {(m_dir / 'output').as_posix()} branch --show-current",
+                    "python3 -m server.cli list",
+                    "python3 -m server.cli status m-bridge",
+                ):
+                    self.assertEqual(
+                        _invoke_hook_subprocess(
+                            {"toolCall": {"name": "run_command", "args": {"CommandLine": safe_cmd}}, "cwd": str(m_dir)},
+                            bridge_env,
+                        )["decision"],
+                        "auto_approve",
+                        f"Expected auto_approve for safe read-only cmd: {safe_cmd}",
+                    )
+                self.assertEqual(
+                    _invoke_hook_subprocess(
+                        {"toolCall": {"name": "search_web", "args": {"query": "piano lessons"}}, "cwd": str(m_dir)},
+                        bridge_env,
+                    )["decision"],
+                    "auto_approve",
+                )
+                self.assertEqual(len(seen_calls), 0)
+
+                # Unsafe / chained / out-of-scope / mutating shell commands STILL forward to /approve!
+                gated_cmds = (
+                    "ls && id",
+                    f"find {m_posix} -delete",
+                    f"ls {tmp.as_posix()}",
+                    f"cat -n {tmp.as_posix()}",
+                    "python3 -m server.cli run m-bridge",
+                    f"git -C {(m_dir / 'output').as_posix()} -c core.pager=id log",
+                    f"git -C {(m_dir / 'output').as_posix()} branch evil-branch",
+                    f"git -C {(m_dir / 'output').as_posix()} diff --no-index /etc/passwd /etc/hosts",
+                    f"rg --pre id foo {m_posix}",
+                )
+                for gated_cmd in gated_cmds:
+                    res_gated = _invoke_hook_subprocess(
+                        {"toolCall": {"name": "run_command", "args": {"CommandLine": gated_cmd}}, "cwd": str(m_dir)},
+                        bridge_env,
+                    )
+                    self.assertEqual(res_gated["decision"], "deny", f"Expected /approve gate for: {gated_cmd}")
+                self.assertEqual(len(seen_calls), len(gated_cmds))
+                seen_calls.clear()
+
                 # Shell command forwards to /approve -> allowed by handler
                 self.assertEqual(
                     _invoke_hook_subprocess(
