@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from server.core.api import CoreApiServer
 from server.core.db import MissionStore
@@ -321,27 +322,137 @@ class TestPreToolUseHookSubprocessAndRules(unittest.TestCase):
                 )
                 self.assertEqual(len(seen_calls), 0)
 
-                # Option 1 read-only shell commands scoped to bridge workspace + search_web auto-approve (0 /approve calls!)
+                # Global ~/.gemini/config/skills/ read-only allowlist in bridge mode (secrets still hard-denied!)
+                fake_gemini = tmp / ".gemini"
+                fake_skills = fake_gemini / "config" / "skills"
+                skill_md = fake_skills / "review-mission" / "SKILL.md"
+                skill_md.parent.mkdir(parents=True, exist_ok=True)
+                skill_md.write_text("# review-mission\n", encoding="utf-8")
+                fake_hooks_json = fake_gemini / "config" / "hooks.json"
+                fake_hooks_json.write_text("{}\n", encoding="utf-8")
+                fake_cli_tok = fake_gemini / "antigravity-cli" / "oauth.json"
+                fake_cli_tok.parent.mkdir(parents=True, exist_ok=True)
+                fake_cli_tok.write_text("SECRET\n", encoding="utf-8")
+                bridge_env["AGY_BRIDGE_SKILLS_DIR"] = str(fake_skills)
+
+                # Read inside ~/.gemini/config/skills/ auto-approves (0 /approve calls)
+                self.assertEqual(
+                    evaluate_hook_request(
+                        {"toolCall": {"name": "read_file", "args": {"Path": str(skill_md)}}, "cwd": str(m_dir)},
+                        env=bridge_env,
+                    )["decision"],
+                    "auto_approve",
+                )
+                # Write inside ~/.gemini/config/skills/ is STILL hard-denied (0 /approve calls)
+                self.assertEqual(
+                    evaluate_hook_request(
+                        {"toolCall": {"name": "write_file", "args": {"Path": str(skill_md)}}, "cwd": str(m_dir)},
+                        env=bridge_env,
+                    )["decision"],
+                    "deny",
+                )
+                # Sibling ~/.gemini secrets/configs remain hard-denied (0 /approve calls)
+                for bad_gemini in (fake_hooks_json, fake_cli_tok):
+                    self.assertEqual(
+                        evaluate_hook_request(
+                            {"toolCall": {"name": "read_file", "args": {"Path": str(bad_gemini)}}, "cwd": str(m_dir)},
+                            env=bridge_env,
+                        )["decision"],
+                        "deny",
+                    )
+                # Sandbox mode STILL denies reading ~/.gemini/config/skills/
+                self.assertEqual(
+                    evaluate_hook_request(
+                        {"toolCall": {"name": "read_file", "args": {"Path": str(skill_md)}}, "cwd": str(m_dir / "workspace")},
+                        env={"AGY_SANDBOX_ROOT": str(m_dir), "AGY_SANDBOX_NETWORK": "private_none"},
+                    )["decision"],
+                    "deny",
+                )
+
+                # Strictly read-only subagent orchestration auto-approves in bridge mode (0 /approve calls)
+                for sub_payload in (
+                    {"toolCall": {"name": "define_subagent", "args": {"Name": "mission_spec_reviewer", "EnableWriteTools": False, "EnableMCPTools": False}}, "cwd": str(m_dir)},
+                    {"toolCall": {"name": "invoke_subagent", "args": {"TypeName": "mission_spec_reviewer", "Role": "Lens 1", "Prompt": "Review", "Workspace": "inherit"}}, "cwd": str(m_dir)},
+                    {"toolCall": {"name": "invoke_subagent", "args": {"TypeName": "mission_spec_challenger", "Role": "Challenger", "Prompt": "Challenge"}}, "cwd": str(m_dir)},
+                    {"toolCall": {"name": "send_message", "args": {"Recipient": "c-1", "Message": "hi"}}, "cwd": str(m_dir)},
+                    {"toolCall": {"name": "manage_subagents", "args": {"Action": "list"}}, "cwd": str(m_dir)},
+                ):
+                    self.assertEqual(
+                        evaluate_hook_request(sub_payload, env=bridge_env)["decision"],
+                        "auto_approve",
+                        f"Expected auto_approve for read-only subagent call: {sub_payload}",
+                    )
+                self.assertEqual(len(seen_calls), 0)
+
+                # Write/MCP/browser/branched subagents STILL forward to /approve
+                gated_subagents = (
+                    {"toolCall": {"name": "define_subagent", "args": {"Name": "writer", "EnableWriteTools": True}}, "cwd": str(m_dir)},
+                    {"toolCall": {"name": "define_subagent", "args": {"Name": "mcp_agent", "EnableMCPTools": True}}, "cwd": str(m_dir)},
+                    {"toolCall": {"name": "define_subagent", "args": {"Name": "spawner", "EnableSubagentTools": True}}, "cwd": str(m_dir)},
+                    {"toolCall": {"name": "invoke_subagent", "args": {"TypeName": "browser", "Role": "Web", "Prompt": "go"}}, "cwd": str(m_dir)},
+                    {"toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Role": "Worker", "Prompt": "go", "Workspace": "branch"}}, "cwd": str(m_dir)},
+                )
+                with mock.patch.dict(os.environ, bridge_env, clear=False):
+                    for gated_sub in gated_subagents:
+                        self.assertEqual(
+                            evaluate_hook_request(gated_sub, env=bridge_env)["decision"],
+                            "deny",
+                            f"Expected /approve gate for: {gated_sub}",
+                        )
+                self.assertEqual(len(seen_calls), len(gated_subagents))
+                seen_calls.clear()
+
+                # Option 1 read-only shell commands, host diagnostics, safe pipes, and search_web auto-approve (0 /approve calls!)
                 m_posix = m_dir.as_posix()
                 for safe_cmd in (
                     "ls -la",
                     f"ls {m_posix}",
                     f"find {m_posix} -maxdepth 2",
                     f"cat {(m_dir / 'workspace' / 'charter.md').as_posix()}",
+                    f"cat {skill_md.as_posix()}",
                     f"head -n 5 {(m_dir / 'workspace' / 'charter.md').as_posix()}",
                     f"git -C {(m_dir / 'output').as_posix()} log -n 5",
                     f"git -C {(m_dir / 'output').as_posix()} branch --show-current",
                     "python3 -m server.cli list",
                     "python3 -m server.cli status m-bridge",
+                    "uname -a",
+                    "uptime",
+                    "hostname -f",
+                    "date -u +%Y-%m-%d",
+                    "df -h",
+                    f"du -sh {m_posix}",
+                    "free -h",
+                    "lscpu",
+                    "lsblk",
+                    "top -bn1",
+                    "hostnamectl status",
+                    "ip -br addr",
+                    "ip route show",
+                    "systemctl status agy-telegram.service --no-pager",
+                    "journalctl -u agy-telegram.service -n 10 --no-pager",
+                    "tailscale status",
+                    "tailscale serve status",
+                    "cat /etc/os-release",
+                    "cat /proc/meminfo",
+                    "ps aux | grep agy | head -n 5",
+                    "cat /etc/os-release | grep PRETTY_NAME | cut -d= -f2",
                 ):
                     self.assertEqual(
-                        _invoke_hook_subprocess(
+                        evaluate_hook_request(
                             {"toolCall": {"name": "run_command", "args": {"CommandLine": safe_cmd}}, "cwd": str(m_dir)},
-                            bridge_env,
+                            env=bridge_env,
                         )["decision"],
                         "auto_approve",
                         f"Expected auto_approve for safe read-only cmd: {safe_cmd}",
                     )
+                # Subprocess sanity check on a host-info pipe + search_web
+                self.assertEqual(
+                    _invoke_hook_subprocess(
+                        {"toolCall": {"name": "run_command", "args": {"CommandLine": "ps aux | grep agy | head -n 5"}}, "cwd": str(m_dir)},
+                        bridge_env,
+                    )["decision"],
+                    "auto_approve",
+                )
                 self.assertEqual(
                     _invoke_hook_subprocess(
                         {"toolCall": {"name": "search_web", "args": {"query": "piano lessons"}}, "cwd": str(m_dir)},
@@ -354,21 +465,35 @@ class TestPreToolUseHookSubprocessAndRules(unittest.TestCase):
                 # Unsafe / chained / out-of-scope / mutating shell commands STILL forward to /approve!
                 gated_cmds = (
                     "ls && id",
+                    "ps aux || id",
                     f"find {m_posix} -delete",
                     f"ls {tmp.as_posix()}",
+                    f"du -sh {tmp.as_posix()}",
                     f"cat -n {tmp.as_posix()}",
+                    "cat /proc/self/environ",
                     "python3 -m server.cli run m-bridge",
                     f"git -C {(m_dir / 'output').as_posix()} -c core.pager=id log",
                     f"git -C {(m_dir / 'output').as_posix()} branch evil-branch",
                     f"git -C {(m_dir / 'output').as_posix()} diff --no-index /etc/passwd /etc/hosts",
                     f"rg --pre id foo {m_posix}",
+                    "hostname evil-host",
+                    "date -s 2026-01-01",
+                    "ip addr add 1.2.3.4/24 dev eth0",
+                    "systemctl restart agy-telegram.service",
+                    "systemctl show agy-telegram.service",
+                    "journalctl -f",
+                    "journalctl --vacuum-size=1M",
+                    "tailscale down",
+                    "ps aux | sort -o /tmp/out",
+                    "sort /etc/passwd",
                 )
-                for gated_cmd in gated_cmds:
-                    res_gated = _invoke_hook_subprocess(
-                        {"toolCall": {"name": "run_command", "args": {"CommandLine": gated_cmd}}, "cwd": str(m_dir)},
-                        bridge_env,
-                    )
-                    self.assertEqual(res_gated["decision"], "deny", f"Expected /approve gate for: {gated_cmd}")
+                with mock.patch.dict(os.environ, bridge_env, clear=False):
+                    for gated_cmd in gated_cmds:
+                        res_gated = evaluate_hook_request(
+                            {"toolCall": {"name": "run_command", "args": {"CommandLine": gated_cmd}}, "cwd": str(m_dir)},
+                            env=bridge_env,
+                        )
+                        self.assertEqual(res_gated["decision"], "deny", f"Expected /approve gate for: {gated_cmd}")
                 self.assertEqual(len(seen_calls), len(gated_cmds))
                 seen_calls.clear()
 

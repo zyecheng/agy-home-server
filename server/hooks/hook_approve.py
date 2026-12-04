@@ -92,7 +92,7 @@ _UNSANDBOXED_FLAGS = (
     "unsandboxed",
     "BypassSandbox",
 )
-_BANNED_SHELL_CHARS = frozenset(";|&$`><\n\r\x00\\()")
+_BANNED_SHELL_CHARS = frozenset(";&$`><\n\r\x00\\()")
 _SAFE_RO_INSPECT_BINS = frozenset({"ls", "stat", "cat", "head", "tail", "wc", "tree"})
 _SAFE_RO_SEARCH_BINS = frozenset({"grep", "rg"})
 _SAFE_RO_GIT_SUBCMDS = frozenset({"status", "log", "diff", "show", "branch", "rev-parse"})
@@ -117,7 +117,62 @@ _FIND_FORBIDDEN_FLAGS = frozenset(
 )
 _GREP_NUMERIC_VALUE_FLAGS = frozenset({"-m", "-A", "-B", "-C"})
 _GREP_PATTERN_VALUE_FLAGS = frozenset({"-e", "-g", "-t", "-T", "--glob", "--type"})
+
+# Standard read-only host diagnostic binaries (Option 1 — broad host-info allowlist)
+_SAFE_RO_HOST_INFO_BINS = frozenset(
+    {
+        "uname",
+        "uptime",
+        "nproc",
+        "whoami",
+        "id",
+        "arch",
+        "free",
+        "lscpu",
+        "lsblk",
+        "lsmem",
+        "vmstat",
+        "mpstat",
+        "iostat",
+        "ps",
+        "lsusb",
+        "lspci",
+        "sensors",
+    }
+)
+_SAFE_RO_PIPE_FILTER_BINS = frozenset({"sort", "uniq", "cut", "tr"})
+_SAFE_RO_SYSTEMCTL_SUBCMDS = frozenset(
+    {"status", "is-active", "is-enabled", "is-failed", "list-units", "list-unit-files", "list-timers"}
+)
+_SAFE_RO_IP_OBJECTS = frozenset({"addr", "address", "a", "route", "r", "link", "l", "neigh", "n"})
+_SAFE_RO_IP_FORBIDDEN_ACTIONS = frozenset({"add", "del", "delete", "set", "change", "replace", "flush", "netns"})
+_SAFE_RO_JOURNALCTL_FORBIDDEN = (
+    "--follow",
+    "--vacuum",
+    "--rotate",
+    "--flush",
+    "--relinquish-var",
+    "--sync",
+    "--file",
+    "--directory",
+    "--update-catalog",
+    "--setup-keys",
+    "--verify",
+)
+_SAFE_BRIDGE_HOST_INFO_FILES = frozenset(
+    {
+        "/etc/os-release",
+        "/usr/lib/os-release",
+        "/etc/hostname",
+        "/proc/cpuinfo",
+        "/proc/meminfo",
+        "/proc/uptime",
+        "/proc/loadavg",
+        "/proc/version",
+    }
+)
 _MAX_RO_CMD_LEN = 2000
+_MAX_RO_PIPE_STAGES = 6
 
 
 def _is_numeric_count(val: str) -> bool:
@@ -127,34 +182,94 @@ def _is_numeric_count(val: str) -> bool:
     idx = 0
     while idx < len(s) and s[idx].isdigit():
         idx += 1
-    return idx > 0 and s[idx:].isalpha() or (idx == len(s) and idx > 0)
+    return idx > 0 and (idx == len(s) or s[idx:].isalpha())
 
 
-def _is_safe_bridge_readonly_command(
-    cmd: str,
+def _is_safe_bridge_host_info_file(path: Path) -> bool:
+    """Return True iff path matches one of the explicit non-secret host info files."""
+    norm = _norm_posix(path)
+    if os.name == "nt" and len(norm) >= 3 and norm[1] == ":":
+        norm = norm[2:]
+    return norm in _SAFE_BRIDGE_HOST_INFO_FILES
+
+
+def _bridge_skills_roots(env: dict[str, str]) -> list[Path]:
+    """Return existing, non-symlink global skills directory roots readable in bridge mode."""
+    override = env.get("AGY_BRIDGE_SKILLS_DIR", "").strip()
+    candidates = [Path(override)] if override else [Path.home() / ".gemini" / "config" / "skills"]
+    roots: list[Path] = []
+    for root in candidates:
+        if root.is_dir() and not root.is_symlink():
+            roots.append(root)
+    return roots
+
+
+def _is_under_bridge_skills(candidate: Path, skills_roots: list[Path]) -> bool:
+    """Return True iff candidate is cleanly inside ~/.gemini/config/skills/ (no symlinks/secrets)."""
+    if not skills_roots:
+        return False
+    if _is_under_any_root(candidate, skills_roots) is None:
+        return False
+    norm = "/" + _norm_posix(candidate).lstrip("/")
+    if any(bad in norm for bad in ("/.ssh/", "/.env", "/antigravity-oauth-token", "/antigravity-cli/")):
+        return False
+    if candidate.name in ("hooks.json", "settings.json", "ipc.token", "bridge.db"):
+        return False
+    return True
+
+
+def _split_safe_pipe_stages(cmd: str) -> list[str] | None:
+    """Split a shell command on unquoted single `|` pipes; reject `||`, empty stages, or unclosed quotes."""
+    stages: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    for ch in cmd:
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            buf.append(ch)
+        elif ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+        elif ch == "|":
+            stage = "".join(buf).strip()
+            if not stage:
+                return None
+            stages.append(stage)
+            buf = []
+        else:
+            buf.append(ch)
+    if quote is not None:
+        return None
+    last = "".join(buf).strip()
+    if not last:
+        return None
+    stages.append(last)
+    return stages if len(stages) <= _MAX_RO_PIPE_STAGES else None
+
+
+def _is_safe_readonly_stage(
+    tokens: list[str],
     *,
+    stage_idx: int,
     cwd: Path,
     ro_roots: list[Path],
+    skills_roots: list[Path],
 ) -> bool:
-    """Return True iff `cmd` is a strictly single-command read-only inspection inside `ro_roots`."""
-    if not isinstance(cmd, str):
-        return False
-    stripped = cmd.strip()
-    if not stripped or len(stripped) > _MAX_RO_CMD_LEN:
-        return False
-    if any(ch in _BANNED_SHELL_CHARS for ch in stripped):
-        return False
-    try:
-        tokens = shlex.split(stripped, posix=True)
-    except ValueError:
-        return False
+    """Validate a single pipeline stage against Option 1 read-only rules."""
     if not tokens:
         return False
 
-    def _path_ok(raw_p: str) -> bool:
+    def _path_ok(raw_p: str, *, allow_host_info: bool = False) -> bool:
         expanded = os.path.expanduser(raw_p)
         cand = _resolve_candidate(expanded, cwd)
-        if cand is None or _is_sensitive_host_path(cand):
+        if cand is None:
+            return False
+        if allow_host_info and _is_safe_bridge_host_info_file(cand):
+            return True
+        if _is_under_bridge_skills(cand, skills_roots):
+            return True
+        if _is_sensitive_host_path(cand):
             return False
         return _is_under_any_root(cand, ro_roots) is not None
 
@@ -189,7 +304,6 @@ def _is_safe_bridge_readonly_command(
             return False
         rest = tokens[idx + 1 :]
         if subcmd == "branch":
-            # Only allow pure listing flags (prevent `git branch new-name` / `-D` / `-m`)
             for arg in rest:
                 if arg in _SAFE_RO_GIT_BRANCH_FLAGS or arg.startswith("--format="):
                     continue
@@ -242,9 +356,15 @@ def _is_safe_bridge_readonly_command(
                 continue
             paths.append(tok)
             idx += 1
-        return all(_path_ok(p) for p in paths) if paths else _path_ok(str(cwd))
+        if not paths:
+            # Stdin filter (`... | head -n 5`, `... | wc -l`) is safe on downstream pipe stages
+            if stage_idx > 0 and prog in ("cat", "head", "tail", "wc"):
+                return True
+            return _path_ok(str(cwd))
+        allow_host_info = prog in ("cat", "head", "tail", "wc", "stat")
+        return all(_path_ok(p, allow_host_info=allow_host_info) for p in paths)
 
-    # 5. Read-only `grep` / `rg` (no --pre/--file/--follow; all path args inside ro_roots)
+    # 5. Read-only `grep` / `rg` (no --pre/--file/--follow; path args inside ro_roots or safe host files)
     if prog in _SAFE_RO_SEARCH_BINS:
         used_e = False
         positionals: list[str] = []
@@ -274,9 +394,183 @@ def _is_safe_bridge_readonly_command(
             positionals.append(tok)
             idx += 1
         path_args = positionals if used_e else positionals[1:]
-        return all(_path_ok(p) for p in path_args) if path_args else _path_ok(str(cwd))
+        if not path_args:
+            return True if stage_idx > 0 else _path_ok(str(cwd))
+        return all(_path_ok(p, allow_host_info=True) for p in path_args)
+
+    # 6. Pure stdin-only pipe filters (only allowed downstream of a safe stage, no file paths)
+    if prog in _SAFE_RO_PIPE_FILTER_BINS:
+        if stage_idx == 0:
+            return False
+        if prog == "sort":
+            for tok in tokens[1:]:
+                if tok.startswith(("-o", "--output", "--files0-from", "--compress-program")):
+                    return False
+                if not tok.startswith("-"):
+                    return False
+            return True
+        if prog == "uniq":
+            return all(tok.startswith("-") for tok in tokens[1:])
+        if prog == "cut":
+            idx = 1
+            while idx < len(tokens):
+                tok = tokens[idx]
+                if tok in ("-d", "-f", "-c", "-b") and idx + 1 < len(tokens):
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                return False
+            return True
+        if prog == "tr":
+            # `tr` never takes file path arguments — only flags and character sets
+            return True
+
+    # 7. Broad read-only host diagnostics (Option 1)
+    if prog in _SAFE_RO_HOST_INFO_BINS:
+        return True
+
+    if prog == "hostname":
+        # Reject positional args (which attempt to SET the hostname)
+        return all(tok.startswith("-") for tok in tokens[1:])
+
+    if prog == "date":
+        for tok in tokens[1:]:
+            if tok in ("-s", "-f", "-r") or tok.startswith(("--set", "--file", "--reference", "-s", "-f")):
+                return False
+            if not (tok.startswith("-") or tok.startswith("+")):
+                return False
+        return True
+
+    if prog == "ss":
+        for tok in tokens[1:]:
+            if tok in ("-F", "--filter") or tok.startswith(("--filter=", "-F")):
+                return False
+        return True
+
+    if prog == "top":
+        # Only allow non-interactive batch single-shot (`top -bn1` / `top -b -n 1`)
+        joined_flags = " ".join(tokens[1:])
+        has_batch = "-b" in tokens[1:] or any(t.startswith("-") and not t.startswith("--") and "b" in t[1:] for t in tokens[1:])
+        has_iter = "-n" in tokens[1:] or any(t.startswith("-") and not t.startswith("--") and "n" in t[1:] for t in tokens[1:])
+        return bool(has_batch and has_iter and len(joined_flags) <= 80)
+
+    if prog == "hostnamectl":
+        rest = [t for t in tokens[1:] if not t.startswith("-")]
+        return not rest or rest in (["status"], ["hostname"])
+
+    if prog == "timedatectl":
+        rest = [t for t in tokens[1:] if not t.startswith("-")]
+        return not rest or rest in (["status"], ["show"])
+
+    if prog == "df":
+        # `df` only reports mount/disk usage stats, never reads file contents or mutates disk
+        return True
+
+    if prog == "du":
+        paths = []
+        idx = 1
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok in ("-d", "--max-depth") and idx + 1 < len(tokens):
+                if not tokens[idx + 1].isdigit():
+                    return False
+                idx += 2
+                continue
+            if tok == "--":
+                paths.extend(tokens[idx + 1 :])
+                break
+            if tok.startswith("-"):
+                if tok in ("-L", "--dereference") or (not tok.startswith("--") and "L" in tok[1:]):
+                    return False
+                idx += 1
+                continue
+            paths.append(tok)
+            idx += 1
+        return all(_path_ok(p) for p in paths) if paths else _path_ok(str(cwd))
+
+    if prog == "ip":
+        # Allow `ip [flags] addr|route|link|neigh [show|list] [iface]` — never add/del/set/flush
+        idx = 1
+        while idx < len(tokens) and tokens[idx].startswith("-"):
+            idx += 1
+        if idx >= len(tokens) or tokens[idx] not in _SAFE_RO_IP_OBJECTS:
+            return False
+        rest = tokens[idx + 1 :]
+        if any(t in _SAFE_RO_IP_FORBIDDEN_ACTIONS for t in rest):
+            return False
+        return True
+
+    if prog == "systemctl":
+        positionals = []
+        idx = 1
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok in ("-n", "--lines", "-t", "--type", "--state") and idx + 1 < len(tokens):
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            positionals.append(tok)
+            idx += 1
+        return bool(positionals and positionals[0] in _SAFE_RO_SYSTEMCTL_SUBCMDS)
+
+    if prog == "journalctl":
+        for tok in tokens[1:]:
+            if tok.startswith(_SAFE_RO_JOURNALCTL_FORBIDDEN):
+                return False
+            if tok.startswith("-") and not tok.startswith("--") and any(ch in tok[1:] for ch in ("f", "D")):
+                return False
+        return True
+
+    if prog == "tailscale":
+        rest = [t for t in tokens[1:] if not t.startswith("-")]
+        if not rest:
+            return False
+        if rest[0] in ("status", "ip", "version", "netcheck"):
+            return True
+        if rest[:2] == ["serve", "status"]:
+            return True
+        return False
 
     return False
+
+
+def _is_safe_bridge_readonly_command(
+    cmd: str,
+    *,
+    cwd: Path,
+    ro_roots: list[Path],
+    skills_roots: list[Path] | None = None,
+) -> bool:
+    """Return True iff `cmd` is a strictly read-only command or safe `|` pipeline."""
+    if not isinstance(cmd, str):
+        return False
+    stripped = cmd.strip()
+    if not stripped or len(stripped) > _MAX_RO_CMD_LEN:
+        return False
+    if any(ch in _BANNED_SHELL_CHARS for ch in stripped):
+        return False
+    stages = _split_safe_pipe_stages(stripped)
+    if not stages:
+        return False
+    s_roots = skills_roots or []
+    for stage_idx, stage in enumerate(stages):
+        try:
+            tokens = shlex.split(stage, posix=True)
+        except ValueError:
+            return False
+        if not _is_safe_readonly_stage(
+            tokens,
+            stage_idx=stage_idx,
+            cwd=cwd,
+            ro_roots=ro_roots,
+            skills_roots=s_roots,
+        ):
+            return False
+    return True
 
 
 def _allow() -> dict[str, Any]:
@@ -505,11 +799,18 @@ def _evaluate_bridge_mode(
     env: dict[str, str],
 ) -> dict[str, Any]:
     if tool_name in SAFE_UI_TOOLS:
-        return _allow()
+        return _auto_approve()
+
+    if tool_name == "command_status":
+        return _auto_approve()
+    if tool_name == "manage_task":
+        action = str(tool_input.get("Action") or tool_input.get("action") or "").strip().lower()
+        if action in ("list", "status"):
+            return _auto_approve()
 
     cwd = Path(cwd_str) if cwd_str else Path.cwd()
     raw_path = _extract_path_arg(tool_input)
-    target = _resolve_candidate(raw_path, cwd) if raw_path else None
+    target = _resolve_candidate(os.path.expanduser(raw_path), cwd) if raw_path else None
 
     # Always block writes to secrets / hook configs even in interactive Alpha bridge mode
     if tool_name in WRITE_TOOLS and target is not None:
@@ -521,7 +822,7 @@ def _evaluate_bridge_mode(
         if target.name in ("ipc.token", "bridge.db"):
             return _deny(f"modifying {target.name} directly is forbidden via bridge")
 
-    # Collect configured read roots (e.g. ~/alpha and ~/missions) for zero-friction inspection
+    # Collect configured read roots (e.g. ~/alpha and ~/missions) + global skills dir
     ro_roots: list[Path] = []
     bridge_ws = env.get("AGY_BRIDGE_WORKSPACE", "").strip()
     if bridge_ws:
@@ -536,10 +837,15 @@ def _evaluate_bridge_mode(
         cleaned = item.strip()
         if cleaned:
             ro_roots.append(Path(cleaned))
+    skills_roots = _bridge_skills_roots(env)
 
-    # Auto-approve safe built-in reads across ~/alpha and ~/missions
+    # Auto-approve safe built-in reads across ~/.gemini/config/skills, safe host-info files, ~/alpha, and ~/missions
     if tool_name in READ_TOOLS:
         check_target = target or cwd
+        if _is_under_bridge_skills(check_target, skills_roots):
+            return _auto_approve()
+        if _is_safe_bridge_host_info_file(check_target):
+            return _auto_approve()
         if _is_sensitive_host_path(check_target):
             return _deny("reading sensitive host path is forbidden via bridge")
         if ro_roots and _is_under_any_root(check_target, ro_roots):
@@ -549,13 +855,29 @@ def _evaluate_bridge_mode(
     if tool_name == "search_web":
         return _auto_approve()
 
-    # Auto-approve strictly read-only, single-command shell inspection scoped to ro_roots (Option 1)
+    # Auto-approve strictly read-only subagent orchestration in bridge mode (e.g. review-mission)
+    # Any mutating tool inside a subagent still inherits hook_approve.py and routes to /approve.
+    if tool_name in SUBAGENT_COMMS_TOOLS:
+        return _auto_approve()
+    if tool_name == "define_subagent":
+        wants_write = bool(tool_input.get("EnableWriteTools") or tool_input.get("enableWriteTools"))
+        wants_mcp = bool(tool_input.get("EnableMCPTools") or tool_input.get("enableMcpTools"))
+        wants_sub = bool(tool_input.get("EnableSubagentTools") or tool_input.get("enableSubagentTools"))
+        if not wants_write and not wants_mcp and not wants_sub:
+            return _auto_approve()
+    if tool_name == "invoke_subagent":
+        sub_type = str(tool_input.get("TypeName") or tool_input.get("typeName") or "").strip().lower()
+        ws_mode = str(tool_input.get("Workspace") or tool_input.get("workspace") or "inherit").strip().lower()
+        if sub_type and sub_type not in _FORBIDDEN_SUBAGENT_TYPES and ws_mode == "inherit":
+            return _auto_approve()
+
+    # Auto-approve strictly read-only shell inspection, host diagnostics, and safe pipes (Option 1)
     if tool_name == "run_command" and ro_roots:
         cmd_str = str(tool_input.get("CommandLine") or tool_input.get("command") or "")
         cmd_cwd_raw = str(tool_input.get("Cwd") or tool_input.get("cwd") or "").strip()
         cmd_cwd = _resolve_candidate(os.path.expanduser(cmd_cwd_raw), cwd) if cmd_cwd_raw else cwd
         if cmd_cwd is not None and _is_safe_bridge_readonly_command(
-            cmd_str, cwd=cmd_cwd, ro_roots=ro_roots
+            cmd_str, cwd=cmd_cwd, ro_roots=ro_roots, skills_roots=skills_roots
         ):
             return _auto_approve()
 
