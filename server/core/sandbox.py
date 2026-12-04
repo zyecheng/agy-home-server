@@ -393,17 +393,28 @@ def _build_worker_prompt(
     if shared_rules:
         parts.extend(["", "SHARED MISSION OPERATING RULES (from ~/missions/GEMINI.md):", shared_rules])
 
-    parts.extend(
-        [
-            "",
-            "TASK:",
-            "1. Read `charter.md` and `sources.md` in `workspace/`, and inspect `state/` and `output/`.",
-            "2. Execute the mission workflow described in `charter.md`.",
-            "3. Update `state/` with any new cursors/notes, and update `output/` ONLY if there are genuinely new findings.",
-            "4. Keep `workspace/` unchanged unless a deliberate, well-justified rule/source improvement is needed.",
-            "5. Finish with a concise plain-text summary of what changed (or why the run was quiet).",
-        ]
-    )
+    custom_task = ""
+    run_prompt_file = ws_dir / "run_prompt.md"
+    if run_prompt_file.exists() and not run_prompt_file.is_symlink():
+        try:
+            custom_task = (safe_read_text(run_prompt_file) or "").strip()[:8000]
+        except ValueError:
+            custom_task = ""
+
+    if custom_task:
+        parts.extend(["", "TASK (from workspace/run_prompt.md):", custom_task])
+    else:
+        parts.extend(
+            [
+                "",
+                "TASK:",
+                "1. Read `charter.md` and `sources.md` in `workspace/`, and inspect `state/` and `output/`.",
+                "2. Execute the workflow defined in `charter.md` (using scripts, skills, or in-sandbox subagents as specified).",
+                "3. Follow `charter.md` to update `state/` and `output/`, leaving `output/` untouched on quiet runs with nothing new to publish.",
+                "4. Keep `workspace/` unchanged unless a deliberate, well-justified rule, source, or script improvement is needed.",
+                "5. Finish with a concise plain-text summary of what changed (or why the run was quiet).",
+            ]
+        )
     return "\n".join(parts)
 
 

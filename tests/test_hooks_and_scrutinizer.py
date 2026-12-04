@@ -17,7 +17,12 @@ from server.core.api import CoreApiServer
 from server.core.db import MissionStore
 from server.core.git_ops import FileChange, RepoDiff, _rmtree_force
 from server.core.missions import init_mission, resolve_readable_peer_outputs
-from server.core.sandbox import _build_sandbox_settings, _collect_sandbox_deny_paths, _stage_readonly_context
+from server.core.sandbox import (
+    _build_sandbox_settings,
+    _build_worker_prompt,
+    _collect_sandbox_deny_paths,
+    _stage_readonly_context,
+)
 from server.core.scheduler import MissionScheduler
 from server.core.scrutinizer import (
     MAX_STAGE_B_DIFF_CHARS,
@@ -428,7 +433,9 @@ class TestCommitScrutinizerStageAAndB(unittest.TestCase):
 
             # Opt-in mount_shared_profile=True mounts profile.md cleanly
             pub_c_opt = dict(pub_c, isolation=dict(pub_c["isolation"], mount_shared_profile=True))
-            _, shared_opt, _, _ = _stage_readonly_context(cfg, pub_c_opt, my_run, peers)
+            my_run_opt = cfg.runs_tmp_dir / "public" / "agy-run-111-opt"
+            my_run_opt.mkdir(parents=True)
+            _, shared_opt, _, _ = _stage_readonly_context(cfg, pub_c_opt, my_run_opt, peers)
             self.assertTrue((shared_opt / "profile.md").exists())
 
             deny_paths = _collect_sandbox_deny_paths(cfg, "pub-c", my_run, peers, network="public_only")
@@ -447,6 +454,28 @@ class TestCommitScrutinizerStageAAndB(unittest.TestCase):
             self.assertIn(f"read_file({cfg.db_path.parent})", deny_rules)
             self.assertIn(f"read_file({other_run})", deny_rules)
             self.assertNotIn(f"read_file({my_run})", deny_rules)
+
+            # Default bootstrap prompt vs optional workspace/run_prompt.md override
+            ws_dir = my_run / "workspace"
+            st_dir = my_run / "state"
+            out_dir = my_run / "output"
+            for d in (ws_dir, st_dir, out_dir):
+                d.mkdir(parents=True, exist_ok=True)
+            default_prompt = _build_worker_prompt(
+                cfg, pub_c, ws_dir, st_dir, out_dir, shared_dir, snaps,
+                trigger_kind="schedule", check_due_note="",
+            )
+            self.assertIn("Execute the workflow defined in `charter.md`", default_prompt)
+            self.assertNotIn("TASK (from workspace/run_prompt.md):", default_prompt)
+
+            (ws_dir / "run_prompt.md").write_text("Run nightly benchmark suite and update output/bench.json.\n", encoding="utf-8")
+            custom_prompt = _build_worker_prompt(
+                cfg, pub_c, ws_dir, st_dir, out_dir, shared_dir, snaps,
+                trigger_kind="manual", check_due_note="delta=1",
+            )
+            self.assertIn("TASK (from workspace/run_prompt.md):", custom_prompt)
+            self.assertIn("Run nightly benchmark suite and update output/bench.json.", custom_prompt)
+            self.assertIn("PRE-CHECK DELTA NOTE:", custom_prompt)
         finally:
             _rmtree_force(td)
 
