@@ -285,7 +285,7 @@ class TestPreToolUseHookSubprocessAndRules(unittest.TestCase):
 
             def _handler(body: dict) -> dict:
                 seen_calls.append(body)
-                if body.get("tool_name") == "run_command" and "echo ok" in str(body.get("tool_input", {})):
+                if body.get("tool_name") == "run_command" and "print(123)" in str(body.get("tool_input", {})):
                     return {"decision": "allow"}
                 return {"decision": "deny", "reason": "human clicked deny"}
 
@@ -436,6 +436,15 @@ class TestPreToolUseHookSubprocessAndRules(unittest.TestCase):
                     "cat /proc/meminfo",
                     "ps aux | grep agy | head -n 5",
                     "cat /etc/os-release | grep PRETTY_NAME | cut -d= -f2",
+                    "uname -a && free -h && df -h",
+                    "uptime; hostname -f",
+                    (
+                        f"git -C {(m_dir / 'output').as_posix()} log -n 10 --oneline "
+                        "&& echo '---STATE---' "
+                        f"&& git -C {(m_dir / 'state').as_posix()} log -n 10 --oneline "
+                        "&& echo '---LENSES---' "
+                        f"&& ls -la {fake_skills.as_posix()}"
+                    ),
                 ):
                     self.assertEqual(
                         evaluate_hook_request(
@@ -462,9 +471,12 @@ class TestPreToolUseHookSubprocessAndRules(unittest.TestCase):
                 )
                 self.assertEqual(len(seen_calls), 0)
 
-                # Unsafe / chained / out-of-scope / mutating shell commands STILL forward to /approve!
+                # Unsafe / chained-mutating / out-of-scope / backgrounded shell commands STILL forward to /approve!
                 gated_cmds = (
-                    "ls && id",
+                    "ls && touch /tmp/x",
+                    "ls & uname",
+                    "ls &&& uname",
+                    "echo ok > /tmp/x",
                     "ps aux || id",
                     f"find {m_posix} -delete",
                     f"ls {tmp.as_posix()}",
@@ -497,10 +509,10 @@ class TestPreToolUseHookSubprocessAndRules(unittest.TestCase):
                 self.assertEqual(len(seen_calls), len(gated_cmds))
                 seen_calls.clear()
 
-                # Shell command forwards to /approve -> allowed by handler
+                # Arbitrary code/shell command forwards to /approve -> allowed by handler
                 self.assertEqual(
                     _invoke_hook_subprocess(
-                        {"toolCall": {"name": "run_command", "args": {"CommandLine": "echo ok"}}, "cwd": str(m_dir)},
+                        {"toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -c 'print(123)'"}}, "cwd": str(m_dir)},
                         bridge_env,
                     )["decision"],
                     "allow",

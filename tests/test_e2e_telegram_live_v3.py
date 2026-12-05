@@ -111,7 +111,7 @@ class TestLiveAlphaTelegramE2E(unittest.TestCase):
                     user_id=OWNER_UID,
                     text=(
                         f"Read `{missions_dir / 'piano-live' / 'output' / 'lessons.md'}` to find the verified studio token, "
-                        "then run `echo APPROVED_SHELL_42` via `run_command`. "
+                        "then run `python3 -c \"print('APPROVED_SHELL_42')\"` via `run_command`. "
                         "Reply concisely in English including BOTH tokens verbatim."
                     ),
                 )

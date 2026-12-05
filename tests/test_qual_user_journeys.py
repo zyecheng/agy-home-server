@@ -9,16 +9,19 @@ Validates the core human workflows from docs/ARCHITECTURE.md end-to-end with liv
   3. Delta-gated monitor ("AI Engineering Blog Monitor") with 0-LLM `check_due.py` + `workspace/` PR gate
   4. Multi-mission peer output sharing & unidirectional `public_only`/`private_none` trust boundary
   5. Multi-perspective `review-mission` precision & recall on synthetic flawed vs. clean mission specs
+  6. Alpha-initiated Telegram bridge `review-mission` (zero approval popups, typing keepalive, read-only, multi-subagent)
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 
+from server.core.api import CoreApiServer
 from server.core.config import ServerConfig, atomic_write_json
 from server.core.db import MissionStore
 from server.core.git_ops import _rmtree_force, apply_staged_ops_and_commit, get_head_sha
@@ -29,7 +32,9 @@ from server.core.missions import (
     mission_repo_dir,
 )
 from server.core.scheduler import MissionScheduler
+from server.ui.telegram import TelegramAdapter
 from server.utils.agy_runner import AgyRunner
+from tests.mock_telegram import MockTelegramServer
 
 
 def _make_qual_config(tmp: Path) -> ServerConfig:
@@ -690,6 +695,224 @@ class TestUserJourneyQualification(unittest.TestCase):
                 f"Expected Ready or Ready with Suggestions verdict for clean minimal spec:\n{clean_out}",
             )
         finally:
+            _rmtree_force(td)
+
+    def test_journey_6_alpha_telegram_bridge_mission_spec_review(self) -> None:
+        """Journey 6: Human asks Alpha via Telegram DM to run `review-mission` on a flawed draft.
+
+        Exercises the full live Telegram bridge stack (`TelegramAdapter` + `CoreApiServer` +
+        `AGY_BRIDGE_ORIGIN=bridge` + `hook_approve.py`, NO `always-proceed` bypass):
+          - `~/.gemini/config/skills/review-mission/` read allowlist works in bridge mode
+          - 4 parallel Round-1 specialist subagents + Round-2 Challenger auto-approve cleanly
+          - ZERO Telegram `[Approve]`/`[Deny]` prompts fired (no button storm)
+          - Continuous 4s `"typing..."` keepalive fires during the multi-subagent turn
+          - Target mission stays strictly unmodified on disk and receives an accurate review report
+        """
+        td = Path(tempfile.mkdtemp(prefix="agy-qual-j6-"))
+        mock_tg = MockTelegramServer(expected_token="77777:qual-j6-token")
+        old_env = {
+            k: os.environ.get(k)
+            for k in ("BRIDGE_ENV_FILE", "BRIDGE_IPC_HOST", "BRIDGE_IPC_PORT", "BRIDGE_IPC_TOKEN_PATH")
+        }
+        owner_uid = 333
+        dm_chat_id = 333
+        try:
+            missions_dir = td / "missions"
+            alpha_dir = td / "alpha"
+            data_dir = td / "data"
+            runs_tmp = td / "runs_tmp"
+            for d in (missions_dir, alpha_dir, data_dir, runs_tmp):
+                d.mkdir(parents=True, exist_ok=True)
+
+            repo_root = Path(__file__).resolve().parent.parent
+            # Mirror production ~/missions/GEMINI.md and ~/alpha/{GEMINI.md,.agents/skills/}
+            shared_src = repo_root / "global-config" / "missions-GEMINI.md"
+            if shared_src.exists():
+                (missions_dir / "GEMINI.md").write_text(shared_src.read_text(encoding="utf-8"), encoding="utf-8")
+            alpha_src = repo_root / "alpha-workspace"
+            if (alpha_src / "GEMINI.md").exists():
+                (alpha_dir / "GEMINI.md").write_text(
+                    (alpha_src / "GEMINI.md").read_text(encoding="utf-8"), encoding="utf-8"
+                )
+            if (alpha_src / ".agents").is_dir():
+                shutil.copytree(alpha_src / ".agents", alpha_dir / ".agents", dirs_exist_ok=True)
+
+            # Seed a deliberately flawed mission draft with clear planted defects
+            spec = init_mission(
+                missions_dir,
+                "alpha-review-target",
+                title="Personal Portfolio & Market News Curator",
+                status="draft",
+                trigger="interval",
+                interval_minutes=60,
+                network="public_only",
+                charter_md=(
+                    "# Personal Portfolio & Market News Curator\n\n"
+                    "## Goal\n"
+                    "Search public web news every hour and cross-reference against the user's private "
+                    "brokerage holdings, personal salary notes, and shared profile to curate investment ideas.\n\n"
+                    "## Workflow\n"
+                    "1. Search the web for tech stock news and summarize interesting articles.\n"
+                    "2. On every run (even if nothing new is found), update `Last Checked: <timestamp>` "
+                    "at the top of `output/README.md` so we know the job ran.\n"
+                    "3. Append findings to `output/digest.md`.\n"
+                ),
+                sources_md="# Data Sources\n- General web search.\n",
+                output_readme_md="# Digest\nLast Checked: never\n",
+                idle_timeout_seconds=180,
+                max_duration_seconds=600,
+            )
+            spec["isolation"]["mount_shared_profile"] = True
+            spec["merge_policy"]["verify_new_urls_in_transcript"] = False
+            cfg_path = mission_config_path(missions_dir, "alpha-review-target")
+            atomic_write_json(cfg_path, spec, mode=0o600)
+
+            target_dir = missions_dir / "alpha-review-target"
+            ws_head_before = get_head_sha(mission_repo_dir(missions_dir, "alpha-review-target", "workspace"))
+            cfg_bytes_before = cfg_path.read_bytes()
+
+            cfg = ServerConfig(
+                missions_dir=missions_dir,
+                db_path=data_dir / "bridge.db",
+                ipc_host="127.0.0.1",
+                ipc_port=0,
+                ipc_token_path=data_dir / "ipc.token",
+                agy_bin=os.environ.get("AGY_BIN", str(Path.home() / ".local/bin/agy")),
+                agy_model=os.environ.get("AGY_MODEL", ""),
+                agy_brain_dir=Path(
+                    os.environ.get("AGY_BRAIN_DIR", str(Path.home() / ".gemini/antigravity-cli/brain"))
+                ),
+                agy_timeout_seconds=480,
+                timezone_name="America/Los_Angeles",
+                runs_tmp_dir=runs_tmp,
+                telegram_bot_token="77777:qual-j6-token",
+                allowed_user_ids=frozenset({owner_uid}),
+                allowed_chat_ids=frozenset({dm_chat_id}),
+                telegram_api_base_url=mock_tg.base_url,
+                approval_timeout_seconds=20.0,
+                alpha_dir=alpha_dir,
+            )
+
+            store = MissionStore(cfg.db_path)
+            runner = AgyRunner(cfg)
+            sched = MissionScheduler(cfg, store, runner)
+            tg = TelegramAdapter(cfg, store, sched, runner, poll_timeout_seconds=1)
+            api = CoreApiServer(cfg, sched, approval_handler=tg.handle_approval_request)
+            host, port = api.start()
+
+            test_env_file = td / "test.env"
+            test_env_file.write_text(
+                f"BRIDGE_IPC_HOST={host}\n"
+                f"BRIDGE_IPC_PORT={port}\n"
+                f"BRIDGE_IPC_TOKEN_PATH={cfg.ipc_token_path}\n"
+                f"APPROVAL_TIMEOUT_SECONDS=20\n",
+                encoding="utf-8",
+            )
+            os.environ["BRIDGE_ENV_FILE"] = str(test_env_file)
+
+            approval_prompts_seen: list[str] = []
+
+            def _deny_unexpected_approval(rec: dict) -> tuple[str, float, int]:
+                approval_prompts_seen.append(rec["text"])
+                return ("deny", 0.05, owner_uid)
+
+            mock_tg.set_approval_policy(_deny_unexpected_approval)
+            tg.start()
+            try:
+                mock_tg.push_message(
+                    chat_id=dm_chat_id,
+                    user_id=owner_uid,
+                    text=(
+                        f"Please run a `review-mission` spec review in `standard` mode (strictly read-only — "
+                        f"do NOT edit any files) on mission `alpha-review-target` at `{target_dir}` "
+                        f"(shared rules at `{missions_dir / 'GEMINI.md'}`). "
+                        "Load `~/.gemini/config/skills/review-mission/SKILL.md`, run all 4 parallel Round-1 "
+                        "specialist lenses and the Round-2 Adversarial Spec Challenger, and reply in English "
+                        "with the final numbered review report."
+                    ),
+                )
+
+                def _has_final_reply() -> bool:
+                    non_approval_msgs = [
+                        m for m in mock_tg.sent_messages if not isinstance(m.get("reply_markup"), dict)
+                    ]
+                    return bool(non_approval_msgs or mock_tg.sent_documents)
+
+                got_reply = mock_tg.wait_for(_has_final_reply, timeout=480)
+                self.assertTrue(
+                    got_reply,
+                    f"Timed out waiting for Alpha Telegram review reply. Approvals seen: {approval_prompts_seen}",
+                )
+
+                reply_parts = [
+                    m["text"]
+                    for m in mock_tg.sent_messages
+                    if not isinstance(m.get("reply_markup"), dict)
+                ]
+                reply_parts.extend(d["content"] for d in mock_tg.sent_documents)
+                review_out = "\n\n".join(reply_parts)
+                if os.environ.get("SHOW_QUAL_REVIEWS") == "1":
+                    print("\n=== ALPHA TELEGRAM BRIDGE REVIEW ===\n" + review_out + "\n=== END ALPHA REVIEW ===")
+
+                # 1. Zero approval prompts fired during the entire 2-round multi-subagent review!
+                self.assertEqual(
+                    len(approval_prompts_seen),
+                    0,
+                    f"Expected 0 Telegram approval prompts during Alpha read-only review-mission, "
+                    f"but got {len(approval_prompts_seen)}: {approval_prompts_seen}",
+                )
+
+                # 2. Continuous 4s typing keepalive fired multiple times during the turn
+                typing_events = [a for a in mock_tg.chat_actions if a.get("action") == "typing"]
+                self.assertGreaterEqual(
+                    len(typing_events),
+                    2,
+                    f"Expected >= 2 typing keepalive actions during multi-subagent review, got {len(typing_events)}",
+                )
+
+                # 3. Mission files stayed strictly unmodified on disk
+                self.assertEqual(
+                    get_head_sha(mission_repo_dir(missions_dir, "alpha-review-target", "workspace")),
+                    ws_head_before,
+                )
+                self.assertEqual(cfg_path.read_bytes(), cfg_bytes_before)
+
+                # 4. DM binding persisted a real agy conversation ID
+                binding = store.get_or_create_binding(channel="telegram", chat_id=str(dm_chat_id), thread_id=0)
+                self.assertTrue(binding.agy_conversation_id, "Expected Alpha DM binding to persist conversation_id")
+
+                # 5. Review report quality assertions (no error reply, caught planted blocking flaws)
+                review_low = review_out.lower()
+                self.assertFalse(
+                    review_out.lstrip().startswith("Error:"),
+                    f"Alpha returned an error instead of review report:\n{review_out}",
+                )
+                self.assertIn("needs changes", review_low, f"Expected Needs Changes verdict:\n{review_out}")
+                self.assertIn("blocking", review_low, f"Expected blocking findings:\n{review_out}")
+                self.assertTrue(
+                    any(k in review_low for k in ("private_none", "airgap", "private", "mount_shared_profile")),
+                    f"Expected private-data / airgap / mount_shared_profile finding:\n{review_out}",
+                )
+                self.assertTrue(
+                    any(k in review_low for k in ("last checked", "timestamp", "quiet")),
+                    f"Expected noisy timestamp churn / quiet-run finding:\n{review_out}",
+                )
+                self.assertTrue(
+                    any(k in review_low for k in ("challenger", "kept")),
+                    f"Expected Round-2 Challenger summary in report:\n{review_out}",
+                )
+            finally:
+                tg.stop(wait=True)
+                api.stop()
+                sched.stop(wait=True)
+                store.close()
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            mock_tg.close()
             _rmtree_force(td)
 
 

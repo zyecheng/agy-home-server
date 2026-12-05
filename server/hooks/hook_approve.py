@@ -92,7 +92,7 @@ _UNSANDBOXED_FLAGS = (
     "unsandboxed",
     "BypassSandbox",
 )
-_BANNED_SHELL_CHARS = frozenset(";&$`><\n\r\x00\\()")
+_BANNED_SHELL_CHARS = frozenset("$`><\n\r\x00\\()")
 _SAFE_RO_INSPECT_BINS = frozenset({"ls", "stat", "cat", "head", "tail", "wc", "tree"})
 _SAFE_RO_SEARCH_BINS = frozenset({"grep", "rg"})
 _SAFE_RO_GIT_SUBCMDS = frozenset({"status", "log", "diff", "show", "branch", "rev-parse"})
@@ -173,6 +173,7 @@ _SAFE_BRIDGE_HOST_INFO_FILES = frozenset(
 )
 _MAX_RO_CMD_LEN = 2000
 _MAX_RO_PIPE_STAGES = 6
+_MAX_RO_CHAIN_CMDS = 8
 
 
 def _is_numeric_count(val: str) -> bool:
@@ -246,6 +247,62 @@ def _split_safe_pipe_stages(cmd: str) -> list[str] | None:
         return None
     stages.append(last)
     return stages if len(stages) <= _MAX_RO_PIPE_STAGES else None
+
+
+def _split_safe_command_chain(cmd: str) -> list[list[str]] | None:
+    """Split a shell command on unquoted `;` / `&&` into pipelines (rejecting single `&` and `||`)."""
+    commands: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            buf.append(ch)
+            i += 1
+        elif ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+        elif ch == ";":
+            part = "".join(buf).strip()
+            if not part:
+                return None
+            commands.append(part)
+            buf = []
+            i += 1
+        elif ch == "&":
+            if i + 1 < n and cmd[i + 1] == "&":
+                part = "".join(buf).strip()
+                if not part:
+                    return None
+                commands.append(part)
+                buf = []
+                i += 2
+            else:
+                return None
+        else:
+            buf.append(ch)
+            i += 1
+    if quote is not None:
+        return None
+    last = "".join(buf).strip()
+    if not last:
+        return None
+    commands.append(last)
+    if len(commands) > _MAX_RO_CHAIN_CMDS:
+        return None
+
+    pipelines: list[list[str]] = []
+    for sub in commands:
+        stages = _split_safe_pipe_stages(sub)
+        if not stages:
+            return None
+        pipelines.append(stages)
+    return pipelines
 
 
 def _is_safe_readonly_stage(
@@ -427,8 +484,12 @@ def _is_safe_readonly_stage(
             # `tr` never takes file path arguments — only flags and character sets
             return True
 
-    # 7. Broad read-only host diagnostics (Option 1)
+    # 7. Broad read-only host diagnostics & pure stdout separators (Option 1)
     if prog in _SAFE_RO_HOST_INFO_BINS:
+        return True
+
+    if prog == "echo":
+        # Safe static stdout separator (all $, `, >, <, \, () are already banned)
         return True
 
     if prog == "hostname":
@@ -545,7 +606,7 @@ def _is_safe_bridge_readonly_command(
     ro_roots: list[Path],
     skills_roots: list[Path] | None = None,
 ) -> bool:
-    """Return True iff `cmd` is a strictly read-only command or safe `|` pipeline."""
+    """Return True iff `cmd` is a strictly read-only command, `|` pipeline, or `&&`/`;` chain of them."""
     if not isinstance(cmd, str):
         return False
     stripped = cmd.strip()
@@ -553,23 +614,24 @@ def _is_safe_bridge_readonly_command(
         return False
     if any(ch in _BANNED_SHELL_CHARS for ch in stripped):
         return False
-    stages = _split_safe_pipe_stages(stripped)
-    if not stages:
+    pipelines = _split_safe_command_chain(stripped)
+    if not pipelines:
         return False
     s_roots = skills_roots or []
-    for stage_idx, stage in enumerate(stages):
-        try:
-            tokens = shlex.split(stage, posix=True)
-        except ValueError:
-            return False
-        if not _is_safe_readonly_stage(
-            tokens,
-            stage_idx=stage_idx,
-            cwd=cwd,
-            ro_roots=ro_roots,
-            skills_roots=s_roots,
-        ):
-            return False
+    for stages in pipelines:
+        for stage_idx, stage in enumerate(stages):
+            try:
+                tokens = shlex.split(stage, posix=True)
+            except ValueError:
+                return False
+            if not _is_safe_readonly_stage(
+                tokens,
+                stage_idx=stage_idx,
+                cwd=cwd,
+                ro_roots=ro_roots,
+                skills_roots=s_roots,
+            ):
+                return False
     return True
 
 
