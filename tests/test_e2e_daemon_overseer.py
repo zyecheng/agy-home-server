@@ -28,9 +28,10 @@ from server.utils.agy_runner import AgyRunner
 class TestLiveDaemonAndOverseerE2E(unittest.TestCase):
     def test_live_systemd_daemon_api_and_sse_roundtrip(self) -> None:
         """Exercises the live `agy-telegram.service` Control Plane over localhost HTTP + SSE."""
-        token_path = Path(
-            os.environ.get("BRIDGE_IPC_TOKEN_PATH", str(Path.home() / "agy-server" / "data" / "ipc.token"))
-        )
+        default_token_path = Path(__file__).resolve().parent.parent / "data" / "ipc.token"
+        if not default_token_path.exists():
+            default_token_path = Path.home() / "agy-server" / "data" / "ipc.token"
+        token_path = Path(os.environ.get("BRIDGE_IPC_TOKEN_PATH", str(default_token_path)))
         if not token_path.exists():
             self.skipTest(f"Live daemon ipc.token not found at {token_path}")
 

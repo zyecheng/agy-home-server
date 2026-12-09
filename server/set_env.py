@@ -11,7 +11,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-ENV_PATH = Path.home() / "agy-server" / ".env"
+ENV_PATH = (
+    Path(os.environ["BRIDGE_ENV_FILE"])
+    if os.environ.get("BRIDGE_ENV_FILE", "").strip()
+    else (Path(__file__).resolve().parent.parent / ".env")
+)
 
 
 def main() -> int:

@@ -7,12 +7,13 @@
 #
 # Usage:
 #   ./scripts/deploy-local.sh
-#   ./scripts/deploy-local.sh --service-user agy-prod
+#   ./scripts/deploy-local.sh --service-user zyecheng-agents --base-dir /home/zyecheng-agents/agy-periodic-agent-tasks
 #   ./scripts/deploy-local.sh --service-user agy --target-dir /home/agy/agy-server --skip-tests
 
 set -euo pipefail
 
 SERVICE_USER="agy"
+BASE_DIR=""
 TARGET_DIR=""
 SKIP_TESTS=0
 
@@ -20,6 +21,10 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --service-user)
             SERVICE_USER="${2:?--service-user requires a value}"
+            shift 2
+            ;;
+        --base-dir)
+            BASE_DIR="${2:?--base-dir requires a value}"
             shift 2
             ;;
         --target-dir)
@@ -55,12 +60,19 @@ if [[ -z "$SERVICE_HOME" || ! -d "$SERVICE_HOME" ]]; then
     exit 1
 fi
 
+if [[ -z "$BASE_DIR" ]]; then
+    BASE_DIR="$SERVICE_HOME"
+elif [[ "$BASE_DIR" != /* ]]; then
+    BASE_DIR="$SERVICE_HOME/$BASE_DIR"
+fi
+BASE_DIR="${BASE_DIR%/}"
+
 if [[ -z "$TARGET_DIR" ]]; then
-    TARGET_DIR="$SERVICE_HOME/agy-server"
+    TARGET_DIR="$BASE_DIR/agy-server"
 fi
 
-MISSIONS_DIR="$SERVICE_HOME/missions"
-ALPHA_DIR="$SERVICE_HOME/alpha"
+MISSIONS_DIR="$BASE_DIR/missions"
+ALPHA_DIR="$BASE_DIR/alpha"
 GEMINI_CFG="$SERVICE_HOME/.gemini/config"
 
 if [[ "$(readlink -f "$REPO_ROOT")" == "$(readlink -f "$TARGET_DIR")" ]]; then
@@ -73,19 +85,26 @@ if [[ "$SKIP_TESTS" -eq 0 ]]; then
     (cd "$REPO_ROOT" && python3 -m unittest discover -s tests)
 fi
 
-echo "Deploying v3 $REPO_ROOT -> $TARGET_DIR (service user: $SERVICE_USER)..."
+echo "Deploying v3 $REPO_ROOT -> $TARGET_DIR (service user: $SERVICE_USER, base dir: $BASE_DIR)..."
 
 sudo install -d -o "$SERVICE_USER" -g "$SERVICE_USER" \
+    "$BASE_DIR" \
     "$TARGET_DIR" \
     "$MISSIONS_DIR" \
+    "$ALPHA_DIR" \
+    "$ALPHA_DIR/.agents" \
+    "$ALPHA_DIR/.agents/skills" \
     "$ALPHA_DIR/.agents/skills/manage-missions" \
+    "$SERVICE_HOME/.gemini" \
+    "$GEMINI_CFG" \
     "$GEMINI_CFG/skills"
 
 sudo install -d -m 700 -o "$SERVICE_USER" -g "$SERVICE_USER" \
     "$TARGET_DIR/data" \
     "$TARGET_DIR/data/backups" \
     "$TARGET_DIR/data/staged_merges" \
-    "$ALPHA_DIR/inbox"
+    "$ALPHA_DIR/inbox" \
+    "$SERVICE_HOME/.gemini/antigravity-cli"
 
 sudo rm -rf "$TARGET_DIR/server" "$TARGET_DIR/tests" "$TARGET_DIR/global-config" "$TARGET_DIR/alpha-workspace" "$TARGET_DIR/systemd"
 
@@ -114,8 +133,10 @@ install_rewritten() {
     local owner="$3"
     local tmp_out
     tmp_out="$(mktemp)"
-    sed \
+    sudo sed \
         -e "s|/home/agy/agy-server|$TARGET_DIR|g" \
+        -e "s|/home/agy/missions|$MISSIONS_DIR|g" \
+        -e "s|/home/agy/alpha|$ALPHA_DIR|g" \
         -e "s|/home/agy|$SERVICE_HOME|g" \
         -e "s|^User=agy$|User=$SERVICE_USER|g" \
         "$src" > "$tmp_out"
@@ -129,25 +150,36 @@ install_rewritten() {
 
 echo "Syncing global hooks, skills, shared rules, AppArmor profile, and systemd units..."
 install_rewritten "$TARGET_DIR/global-config/hooks.json" "$GEMINI_CFG/hooks.json" "$SERVICE_USER"
-for skill_dir in "$TARGET_DIR/global-config/skills"/*/; do
+for skill_dir in "$REPO_ROOT/global-config/skills"/*/; do
     [[ -d "$skill_dir" ]] || continue
     skill_name="$(basename "$skill_dir")"
     sudo rm -rf "$GEMINI_CFG/skills/$skill_name"
-    sudo cp -r "${skill_dir%/}" "$GEMINI_CFG/skills/$skill_name"
+    sudo cp -r "$TARGET_DIR/global-config/skills/$skill_name" "$GEMINI_CFG/skills/$skill_name"
+    if [[ "$BASE_DIR" != "$SERVICE_HOME" ]]; then
+        sudo find "$GEMINI_CFG/skills/$skill_name" -type f -name "*.md" -exec sed -i \
+            -e "s|~/missions|$MISSIONS_DIR|g" \
+            -e "s|~/alpha|$ALPHA_DIR|g" \
+            -e "s|/home/agy/agy-server|$TARGET_DIR|g" {} +
+    fi
     sudo chown -R "$SERVICE_USER:$SERVICE_USER" "$GEMINI_CFG/skills/$skill_name"
     sudo chmod -R u+rwX,go+rX,go-w "$GEMINI_CFG/skills/$skill_name"
 done
-sudo install -m 644 -o "$SERVICE_USER" -g "$SERVICE_USER" \
-    "$TARGET_DIR/global-config/missions-GEMINI.md" "$MISSIONS_DIR/GEMINI.md"
-sudo install -m 644 -o "$SERVICE_USER" -g "$SERVICE_USER" \
-    "$TARGET_DIR/alpha-workspace/GEMINI.md" "$ALPHA_DIR/GEMINI.md"
-sudo install -m 644 -o "$SERVICE_USER" -g "$SERVICE_USER" \
-    "$TARGET_DIR/alpha-workspace/.agents/skills/manage-missions/SKILL.md" "$ALPHA_DIR/.agents/skills/manage-missions/SKILL.md"
+install_rewritten "$TARGET_DIR/global-config/missions-GEMINI.md" "$MISSIONS_DIR/GEMINI.md" "$SERVICE_USER"
+install_rewritten "$TARGET_DIR/alpha-workspace/GEMINI.md" "$ALPHA_DIR/GEMINI.md" "$SERVICE_USER"
+install_rewritten "$TARGET_DIR/alpha-workspace/.agents/skills/manage-missions/SKILL.md" "$ALPHA_DIR/.agents/skills/manage-missions/SKILL.md" "$SERVICE_USER"
+if [[ "$BASE_DIR" != "$SERVICE_HOME" ]]; then
+    sudo sed -i -e "s|~/missions|$MISSIONS_DIR|g" -e "s|~/alpha|$ALPHA_DIR|g" \
+        "$MISSIONS_DIR/GEMINI.md" \
+        "$ALPHA_DIR/GEMINI.md" \
+        "$ALPHA_DIR/.agents/skills/manage-missions/SKILL.md"
+    printf 'MISSIONS_DIR=%s\nALPHA_DIR=%s\n' "$MISSIONS_DIR" "$ALPHA_DIR" \
+        | sudo -u "$SERVICE_USER" env HOME="$SERVICE_HOME" python3 "$TARGET_DIR/server/set_env.py"
+fi
 
 if command -v apparmor_parser >/dev/null 2>&1; then
     install_rewritten "$TARGET_DIR/global-config/apparmor/agy" "/etc/apparmor.d/agy" "root"
     sudo apparmor_parser -r /etc/apparmor.d/agy
-    if [[ -f "$TARGET_DIR/global-config/apparmor/bwrap" ]]; then
+    if sudo test -f "$TARGET_DIR/global-config/apparmor/bwrap"; then
         install_rewritten "$TARGET_DIR/global-config/apparmor/bwrap" "/etc/apparmor.d/bwrap" "root"
         sudo apparmor_parser -r /etc/apparmor.d/bwrap
     fi
