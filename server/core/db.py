@@ -83,6 +83,20 @@ class LiaisonBinding:
     active: bool
     created_at: float
     updated_at: float
+    last_briefing_text: str = ""
+    last_briefing_sha: str = ""
+    last_briefing_at: float = 0.0
+    last_briefing_delivered: bool = True
+
+
+@dataclass
+class LiaisonBriefing:
+    id: int
+    binding_id: int
+    commit_sha: str
+    briefing_text: str
+    created_at: float
+    delivered: bool = False
 
 
 class MissionStore:
@@ -181,7 +195,11 @@ class MissionStore:
                     agy_conversation_id TEXT,
                     active INTEGER NOT NULL DEFAULT 1,
                     created_at REAL NOT NULL,
-                    updated_at REAL NOT NULL
+                    updated_at REAL NOT NULL,
+                    last_briefing_text TEXT NOT NULL DEFAULT '',
+                    last_briefing_sha TEXT NOT NULL DEFAULT '',
+                    last_briefing_at REAL NOT NULL DEFAULT 0.0,
+                    last_briefing_delivered INTEGER NOT NULL DEFAULT 1
                 );
 
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_liaison_active_endpoint
@@ -191,6 +209,19 @@ class MissionStore:
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_liaison_active_mission
                     ON liaison_bindings(mission_id)
                     WHERE active = 1 AND mission_id IS NOT NULL;
+
+                CREATE TABLE IF NOT EXISTS liaison_briefings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    binding_id INTEGER NOT NULL,
+                    commit_sha TEXT NOT NULL DEFAULT '',
+                    briefing_text TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    delivered INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY (binding_id) REFERENCES liaison_bindings(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_liaison_briefings_binding
+                    ON liaison_briefings(binding_id, delivered, id);
 
                 CREATE TABLE IF NOT EXISTS kv_state (
                     key TEXT PRIMARY KEY,
@@ -206,6 +237,26 @@ class MissionStore:
             if "base_head_sha" not in cols:
                 self._conn.execute(
                     "ALTER TABLE pending_merges ADD COLUMN base_head_sha TEXT NOT NULL DEFAULT '';"
+                )
+            binding_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(liaison_bindings);").fetchall()
+            }
+            if "last_briefing_text" not in binding_cols:
+                self._conn.execute(
+                    "ALTER TABLE liaison_bindings ADD COLUMN last_briefing_text TEXT NOT NULL DEFAULT '';"
+                )
+            if "last_briefing_sha" not in binding_cols:
+                self._conn.execute(
+                    "ALTER TABLE liaison_bindings ADD COLUMN last_briefing_sha TEXT NOT NULL DEFAULT '';"
+                )
+            if "last_briefing_at" not in binding_cols:
+                self._conn.execute(
+                    "ALTER TABLE liaison_bindings ADD COLUMN last_briefing_at REAL NOT NULL DEFAULT 0.0;"
+                )
+            if "last_briefing_delivered" not in binding_cols:
+                self._conn.execute(
+                    "ALTER TABLE liaison_bindings ADD COLUMN last_briefing_delivered INTEGER NOT NULL DEFAULT 1;"
                 )
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
 
@@ -612,6 +663,7 @@ class MissionStore:
 
     @staticmethod
     def _row_to_binding(row: sqlite3.Row) -> LiaisonBinding:
+        keys = set(row.keys())
         return LiaisonBinding(
             id=int(row["id"]),
             mission_id=row["mission_id"],
@@ -623,6 +675,12 @@ class MissionStore:
             active=bool(row["active"]),
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
+            last_briefing_text=str(row["last_briefing_text"]) if "last_briefing_text" in keys else "",
+            last_briefing_sha=str(row["last_briefing_sha"]) if "last_briefing_sha" in keys else "",
+            last_briefing_at=float(row["last_briefing_at"]) if "last_briefing_at" in keys else 0.0,
+            last_briefing_delivered=(
+                bool(row["last_briefing_delivered"]) if "last_briefing_delivered" in keys else True
+            ),
         )
 
     def get_or_create_binding(
@@ -714,7 +772,149 @@ class MissionStore:
     def set_binding_conversation(self, binding_id: int, conversation_id: str | None) -> None:
         now = time.time()
         with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE liaison_bindings SET agy_conversation_id = ?, updated_at = ? WHERE id = ?",
-                (conversation_id, now, int(binding_id)),
+            if conversation_id is None:
+                # On /new reset, re-arm the most recent briefing (plus any already undelivered)
+                self._conn.execute(
+                    "UPDATE liaison_bindings SET agy_conversation_id = NULL, "
+                    "last_briefing_delivered = CASE WHEN last_briefing_text != '' THEN 0 ELSE 1 END, "
+                    "updated_at = ? WHERE id = ?",
+                    (now, int(binding_id)),
+                )
+                self._conn.execute(
+                    "UPDATE liaison_briefings SET delivered = 0 "
+                    "WHERE id = (SELECT MAX(id) FROM liaison_briefings WHERE binding_id = ?)",
+                    (int(binding_id),),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE liaison_bindings SET agy_conversation_id = ?, updated_at = ? WHERE id = ?",
+                    (conversation_id, now, int(binding_id)),
+                )
+
+    @staticmethod
+    def _row_to_briefing(row: sqlite3.Row) -> LiaisonBriefing:
+        return LiaisonBriefing(
+            id=int(row["id"]),
+            binding_id=int(row["binding_id"]),
+            commit_sha=str(row["commit_sha"]),
+            briefing_text=str(row["briefing_text"]),
+            created_at=float(row["created_at"]),
+            delivered=bool(row["delivered"]),
+        )
+
+    def record_binding_briefing(
+        self,
+        binding_id: int,
+        *,
+        text: str,
+        commit_sha: str = "",
+        briefing_at: float | None = None,
+        max_history: int = 50,
+    ) -> int:
+        """Append a sent Alpha briefing to the binding's undelivered queue (and update latest summary)."""
+        ts = time.time() if briefing_at is None else float(briefing_at)
+        clean_text = (text or "").strip()[:2000]
+        clean_sha = (commit_sha or "")[:64]
+        bid = int(binding_id)
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "INSERT INTO liaison_briefings (binding_id, commit_sha, briefing_text, created_at, delivered) "
+                "VALUES (?, ?, ?, ?, 0)",
+                (bid, clean_sha, clean_text, ts),
             )
+            briefing_id = int(cur.lastrowid or 0)
+            self._conn.execute(
+                "UPDATE liaison_bindings "
+                "SET last_briefing_text = ?, last_briefing_sha = ?, last_briefing_at = ?, "
+                "last_briefing_delivered = 0, updated_at = ? WHERE id = ?",
+                (clean_text, clean_sha, ts, ts, bid),
+            )
+            # Prune old already-delivered history beyond max_history so DB stays bounded
+            self._conn.execute(
+                "DELETE FROM liaison_briefings "
+                "WHERE binding_id = ? AND delivered = 1 AND id NOT IN ("
+                "  SELECT id FROM liaison_briefings WHERE binding_id = ? ORDER BY id DESC LIMIT ?"
+                ")",
+                (bid, bid, max(10, int(max_history))),
+            )
+            return briefing_id
+
+    def list_undelivered_briefings(
+        self, binding_id: int, *, limit: int = 10
+    ) -> tuple[list[LiaisonBriefing], int]:
+        """Return `(chronological_briefings, omitted_earlier_count)` for undelivered briefings on a binding."""
+        bid = int(binding_id)
+        lim = max(1, min(50, int(limit)))
+        with self._lock:
+            total_row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM liaison_briefings WHERE binding_id = ? AND delivered = 0",
+                (bid,),
+            ).fetchone()
+            total = int(total_row["cnt"]) if total_row else 0
+            if total == 0:
+                return [], 0
+            rows = self._conn.execute(
+                "SELECT * FROM liaison_briefings "
+                "WHERE binding_id = ? AND delivered = 0 "
+                "ORDER BY id DESC LIMIT ?",
+                (bid, lim),
+            ).fetchall()
+            briefings = [self._row_to_briefing(r) for r in reversed(rows)]
+            omitted = max(0, total - len(briefings))
+            return briefings, omitted
+
+    def mark_briefings_delivered(
+        self,
+        binding_id: int,
+        *,
+        up_to_id: int,
+    ) -> None:
+        """Mark all undelivered briefings up to `up_to_id` as delivered (race-safe if newer ones arrive mid-turn)."""
+        now = time.time()
+        bid = int(binding_id)
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE liaison_briefings SET delivered = 1 "
+                "WHERE binding_id = ? AND delivered = 0 AND id <= ?",
+                (bid, int(up_to_id)),
+            )
+            remaining = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM liaison_briefings WHERE binding_id = ? AND delivered = 0",
+                (bid,),
+            ).fetchone()
+            all_done = 1 if (remaining and int(remaining["cnt"]) == 0) else 0
+            self._conn.execute(
+                "UPDATE liaison_bindings SET last_briefing_delivered = ?, updated_at = ? WHERE id = ?",
+                (all_done, now, bid),
+            )
+
+    def mark_binding_briefing_delivered(
+        self,
+        binding_id: int,
+        *,
+        expected_briefing_at: float | None = None,
+    ) -> None:
+        """Mark the stored briefing as surfaced to the interactive Alpha conversation (race-safe)."""
+        now = time.time()
+        bid = int(binding_id)
+        with self._lock, self._conn:
+            if expected_briefing_at is not None:
+                self._conn.execute(
+                    "UPDATE liaison_briefings SET delivered = 1 "
+                    "WHERE binding_id = ? AND delivered = 0 AND created_at <= ?",
+                    (bid, float(expected_briefing_at)),
+                )
+                self._conn.execute(
+                    "UPDATE liaison_bindings SET last_briefing_delivered = 1, updated_at = ? "
+                    "WHERE id = ? AND last_briefing_at = ?",
+                    (now, bid, float(expected_briefing_at)),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE liaison_briefings SET delivered = 1 WHERE binding_id = ?",
+                    (bid,),
+                )
+                self._conn.execute(
+                    "UPDATE liaison_bindings SET last_briefing_delivered = 1, updated_at = ? WHERE id = ?",
+                    (now, bid),
+                )

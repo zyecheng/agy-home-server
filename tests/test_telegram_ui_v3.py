@@ -173,9 +173,15 @@ class TestTelegramAdapterV3(unittest.TestCase):
         )
         self.assertEqual(len(self.mock_tg.created_topics), 1)
         topic_tid = self.mock_tg.created_topics[0]["message_thread_id"]
-        # Output notification ALSO arrived in that dedicated Forum Topic
+        # Output notification ALSO arrived in that dedicated Forum Topic via Alpha Chinese briefing
         self.assertTrue(
-            any(m["thread_id"] == topic_tid and "New output committed" in m["text"] for m in self.mock_tg.sent_messages)
+            any(
+                m["thread_id"] == topic_tid
+                and "report.md" in m["text"]
+                and "New output committed" not in m["text"]
+                for m in self.mock_tg.sent_messages
+            ),
+            f"Expected Alpha Chinese briefing in topic {topic_tid}, got: {self.mock_tg.sent_messages}",
         )
 
         # 3. Click inline [Merge] button -> commits workspace/sources.md and edits PR card in place!
@@ -197,7 +203,7 @@ class TestTelegramAdapterV3(unittest.TestCase):
         )
         self.assertIn("example.com/feed.xml", (ws / "sources.md").read_text(encoding="utf-8"))
 
-        # 4. Replying in the Mission Forum Topic routes to a mission-tagged Alpha turn
+        # 4. Replying in the Mission Forum Topic routes to a mission-tagged Alpha turn with Option-2 briefing memory
         self.mock_tg.push_message(
             chat_id=FORUM_CHAT_ID,
             user_id=OWNER_UID,
@@ -207,7 +213,12 @@ class TestTelegramAdapterV3(unittest.TestCase):
         )
         self.assertTrue(
             self.mock_tg.wait_for(
-                lambda: any(m["thread_id"] == topic_tid and "Alpha reply from cwd=alpha" in m["text"] for m in self.mock_tg.sent_messages),
+                lambda: any(
+                    m["thread_id"] == topic_tid
+                    and "Alpha reply from cwd=alpha" in m["text"]
+                    and "has_last_briefing=1" in m["text"]
+                    for m in self.mock_tg.sent_messages
+                ),
                 timeout=10,
             )
         )
@@ -277,6 +288,156 @@ class TestTelegramAdapterV3(unittest.TestCase):
         )
         self.assertEqual(code3, 200)
         self.assertEqual(resp3["decision"], "deny")
+
+    def test_alpha_output_briefing_memory_continuity_and_fallback(self) -> None:
+        init_mission(self.config.missions_dir, "brief-test", title="Briefing Test", trigger="manual")
+
+        # 1. Two consecutive auto-merged runs BEFORE user replies -> BOTH briefings queued chronologically!
+        os.environ["FAKE_AGY_SCENARIO"] = "benign"
+        out1 = self.scheduler.run_mission_sync("brief-test", trigger_kind="manual", force=True)
+        self.assertEqual(out1.status, "succeeded")
+        self.assertIn("output", out1.auto_merged)
+
+        self.assertTrue(
+            self.mock_tg.wait_for(
+                lambda: len([m for m in self.mock_tg.sent_messages if "report.md" in m["text"]]) >= 1,
+                timeout=10,
+            )
+        )
+        topic_tid = self.mock_tg.created_topics[0]["message_thread_id"]
+        out_dir = mission_repo_dir(self.config.missions_dir, "brief-test", "output")
+        apply_staged_ops_and_commit(
+            out_dir,
+            [{"rel_path": "report.md", "action": "upsert", "is_executable": False}],
+            inline_payloads={"report.md": b"# Intermediate\nchange between run 1 and run 2\n"},
+            commit_message="Modify report so run 2 produces a second output commit",
+        )
+        out2_run = self.scheduler.run_mission_sync("brief-test", trigger_kind="manual", force=True)
+        self.assertEqual(out2_run.status, "succeeded")
+        self.assertIn("output", out2_run.auto_merged)
+        self.assertTrue(
+            self.mock_tg.wait_for(
+                lambda: len([m for m in self.mock_tg.sent_messages if "report.md" in m["text"]]) >= 2,
+                timeout=10,
+            )
+        )
+
+        binding = self.store.get_binding_for_mission("brief-test")
+        assert binding is not None
+        self.assertIn("report.md", binding.last_briefing_text)
+        self.assertEqual(binding.last_briefing_sha, out2_run.auto_merged["output"])
+        self.assertFalse(binding.last_briefing_delivered)
+        queued, omitted = self.store.list_undelivered_briefings(binding.id)
+        self.assertEqual(omitted, 0)
+        self.assertEqual(len(queued), 2)
+        self.assertEqual(queued[0].commit_sha, out1.auto_merged["output"])
+        self.assertEqual(queued[1].commit_sha, out2_run.auto_merged["output"])
+
+        # 2. First interactive reply receives ALL 2 undelivered briefings once and marks both delivered
+        self.mock_tg.push_message(
+            chat_id=FORUM_CHAT_ID,
+            user_id=OWNER_UID,
+            chat_type="supergroup",
+            thread_id=topic_tid,
+            text="展开说说第一条报告",
+        )
+        self.assertTrue(
+            self.mock_tg.wait_for(
+                lambda: any(
+                    m["thread_id"] == topic_tid
+                    and "Alpha reply from cwd=alpha" in m["text"]
+                    and "has_last_briefing=1" in m["text"]
+                    and "briefing_count=2" in m["text"]
+                    for m in self.mock_tg.sent_messages
+                ),
+                timeout=10,
+            )
+        )
+        binding_after = self.store.get_binding_by_id(binding.id)
+        assert binding_after is not None
+        self.assertTrue(binding_after.last_briefing_delivered)
+        queued_after, _ = self.store.list_undelivered_briefings(binding.id)
+        self.assertEqual(len(queued_after), 0)
+
+        # Race-safety check: marking up_to_id leaves any newer briefing undelivered
+        b_early = self.store.record_binding_briefing(binding.id, text="Early briefing", commit_sha="1111111")
+        b_late = self.store.record_binding_briefing(binding.id, text="Late briefing", commit_sha="2222222")
+        self.store.mark_briefings_delivered(binding.id, up_to_id=b_early)
+        rem, _ = self.store.list_undelivered_briefings(binding.id)
+        self.assertEqual([b.id for b in rem], [b_late])
+        self.store.mark_briefings_delivered(binding.id, up_to_id=b_late)
+
+        # 3. Second interactive reply does NOT duplicate [last_briefing_sent]
+        self.mock_tg.push_message(
+            chat_id=FORUM_CHAT_ID,
+            user_id=OWNER_UID,
+            chat_type="supergroup",
+            thread_id=topic_tid,
+            text="还有别的吗",
+        )
+        self.assertTrue(
+            self.mock_tg.wait_for(
+                lambda: len(
+                    [
+                        m
+                        for m in self.mock_tg.sent_messages
+                        if m["thread_id"] == topic_tid and "Alpha reply from cwd=alpha" in m["text"]
+                    ]
+                )
+                >= 2,
+                timeout=10,
+            )
+        )
+        alpha_replies = [
+            m["text"]
+            for m in self.mock_tg.sent_messages
+            if m["thread_id"] == topic_tid and "Alpha reply from cwd=alpha" in m["text"]
+        ]
+        self.assertNotIn("has_last_briefing=1", alpha_replies[-1])
+
+        # 4. /new re-arms the stored briefing so the fresh conversation retains continuity
+        self.mock_tg.push_message(
+            chat_id=FORUM_CHAT_ID,
+            user_id=OWNER_UID,
+            chat_type="supergroup",
+            thread_id=topic_tid,
+            text="/new",
+        )
+        self.assertTrue(
+            self.mock_tg.wait_for(
+                lambda: any(
+                    m["thread_id"] == topic_tid and "fresh conversation" in m["text"].lower()
+                    for m in self.mock_tg.sent_messages
+                ),
+                timeout=8,
+            )
+        )
+        binding_reset = self.store.get_binding_by_id(binding.id)
+        assert binding_reset is not None
+        self.assertIsNone(binding_reset.agy_conversation_id)
+        self.assertFalse(binding_reset.last_briefing_delivered)
+
+        # 5. Briefing LLM failure gracefully falls back to raw summary (never drops the notification!)
+        out_dir = mission_repo_dir(self.config.missions_dir, "brief-test", "output")
+        apply_staged_ops_and_commit(
+            out_dir,
+            [{"rel_path": "report.md", "action": "upsert", "is_executable": False}],
+            inline_payloads={"report.md": b"# Previous\nold content\n"},
+            commit_message="Reset report so next run produces a diff",
+        )
+        os.environ["FAKE_AGY_SCENARIO"] = "briefing_error"
+        out2 = self.scheduler.run_mission_sync("brief-test", trigger_kind="manual", force=True)
+        self.assertEqual(out2.status, "succeeded")
+        self.assertIn("output", out2.auto_merged)
+        self.assertTrue(
+            self.mock_tg.wait_for(
+                lambda: any(
+                    m["thread_id"] == topic_tid and "New output committed" in m["text"]
+                    for m in self.mock_tg.sent_messages
+                ),
+                timeout=10,
+            )
+        )
 
 
 if __name__ == "__main__":

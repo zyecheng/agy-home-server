@@ -2,7 +2,7 @@
 # Copyright (c) 2026 zyecheng
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Safely update KEY=VALUE entries in ~/agy-server/.env from stdin (0600, never echoes secrets)."""
+"""Safely update KEY=VALUE entries in credentials/.env from stdin (0600, never echoes secrets)."""
 
 from __future__ import annotations
 
@@ -11,11 +11,13 @@ import sys
 import tempfile
 from pathlib import Path
 
-ENV_PATH = (
-    Path(os.environ["BRIDGE_ENV_FILE"])
-    if os.environ.get("BRIDGE_ENV_FILE", "").strip()
-    else (Path(__file__).resolve().parent.parent / ".env")
-)
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from server.core.config import resolve_env_file
+
+ENV_PATH = resolve_env_file(_REPO_ROOT) or (_REPO_ROOT / ".env")
 
 
 def main() -> int:
@@ -35,6 +37,11 @@ def main() -> int:
         return 1
 
     ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if ENV_PATH.parent.name == "credentials":
+            os.chmod(ENV_PATH.parent, 0o700)
+    except OSError:
+        pass
     existing_lines = (
         ENV_PATH.read_text(encoding="utf-8").splitlines() if ENV_PATH.exists() else []
     )

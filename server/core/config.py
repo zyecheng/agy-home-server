@@ -51,12 +51,50 @@ def validate_telegram_api_base_url(raw: str) -> str:
     )
 
 
+def _safe_exists(path: Path) -> bool:
+    """Return True if path exists, returning False on PermissionError/OSError (e.g. root-only 0700 dir)."""
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
+def resolve_credentials_dir(repo_root: Path) -> Path:
+    """Resolve the dedicated credentials directory (default: `<base_dir>/credentials`)."""
+    env_override = os.environ.get("AGY_CREDENTIALS_DIR", "").strip()
+    if env_override:
+        return Path(env_override)
+    return repo_root.parent / "credentials"
+
+
 def resolve_env_file(repo_root: Path) -> Path | None:
     """Resolve optional BRIDGE_ENV_FILE consistently across daemon, hooks, and CLI."""
     env_override = os.environ.get("BRIDGE_ENV_FILE")
     if env_override is not None:
         return Path(env_override) if env_override.strip() else None
-    return repo_root / ".env"
+    cred_dir = resolve_credentials_dir(repo_root)
+    cred_env = cred_dir / ".env"
+    if os.environ.get("AGY_CREDENTIALS_DIR", "").strip() or _safe_exists(cred_env):
+        return cred_env
+    legacy_env = repo_root / ".env"
+    if _safe_exists(legacy_env):
+        return legacy_env
+    return cred_env if _safe_exists(cred_dir) else legacy_env
+
+
+def _resolve_default_ipc_token_path(
+    db_path: Path, *, db_path_overridden: bool
+) -> Path:
+    """Resolve default ipc.token path (preferring systemd RuntimeDirectory outside base_dir)."""
+    if not db_path_overridden:
+        rt_dir = os.environ.get("RUNTIME_DIRECTORY", "").strip()
+        if rt_dir:
+            return Path(rt_dir) / "ipc.token"
+        if os.name != "nt":
+            systemd_rt = Path("/run/agy-telegram/ipc.token")
+            if _safe_exists(systemd_rt):
+                return systemd_rt
+    return db_path.parent / "ipc.token"
 
 
 def parse_dotenv(path: Path) -> dict[str, str]:
@@ -239,8 +277,14 @@ def load_ipc_client_settings(repo_root: Path) -> tuple[str, int, Path, float]:
 
     url_host = format_loopback_url_host(_get("BRIDGE_IPC_HOST", "127.0.0.1"))
     ipc_port = int(_get("BRIDGE_IPC_PORT", "8765"))
-    db_path = Path(_get("BRIDGE_DB_PATH", str(repo_root / "data" / "bridge.db")))
-    token_path = Path(_get("BRIDGE_IPC_TOKEN_PATH", str(db_path.parent / "ipc.token")))
+    raw_db_path = _get("BRIDGE_DB_PATH", "")
+    db_path = Path(raw_db_path) if raw_db_path else (repo_root / "data" / "bridge.db")
+    raw_token_path = _get("BRIDGE_IPC_TOKEN_PATH", "")
+    token_path = (
+        Path(raw_token_path)
+        if raw_token_path
+        else _resolve_default_ipc_token_path(db_path, db_path_overridden=bool(raw_db_path))
+    )
     approval_timeout = max(0.05, _parse_float(_get("APPROVAL_TIMEOUT_SECONDS", "120"), 120.0))
     return url_host, ipc_port, token_path, approval_timeout
 
@@ -324,11 +368,63 @@ class ServerConfig:
     max_inline_chars: int = 3500
     use_agy_sandbox: bool = True
     alpha_dir: Path | None = None
+    base_dir: Path | None = None
+    credentials_dir: Path | None = None
 
     @property
     def effective_alpha_dir(self) -> Path:
         """Chief-of-Staff UI workspace (`~/alpha/`, outside `~/missions/`)."""
         return self.alpha_dir if self.alpha_dir is not None else (self.missions_dir.parent / "alpha")
+
+    @property
+    def effective_base_dir(self) -> Path | None:
+        """Relocated periodic-missions base directory (e.g. `~/agy-periodic-agent-tasks`), if distinct from `$HOME`."""
+        home = Path.home().resolve()
+        if self.base_dir is not None:
+            try:
+                resolved = self.base_dir.resolve()
+                if resolved != home and resolved != resolved.parent:
+                    return self.base_dir
+            except OSError:
+                return self.base_dir
+        try:
+            m_parent = self.missions_dir.parent.resolve()
+            a_parent = self.effective_alpha_dir.parent.resolve()
+            if m_parent == a_parent and m_parent != home and m_parent != m_parent.parent:
+                return self.missions_dir.parent
+        except OSError:
+            pass
+        return None
+
+    @property
+    def effective_credentials_dir(self) -> Path:
+        """Dedicated credentials directory (strictly denied to all agent sessions)."""
+        if self.credentials_dir is not None:
+            return self.credentials_dir
+        if self.base_dir is not None:
+            return self.base_dir / "credentials"
+        return self.missions_dir.parent / "credentials"
+
+    @property
+    def effective_bridge_read_roots(self) -> list[Path]:
+        """Read roots auto-approved for interactive Alpha sessions (credentials always excluded by hook)."""
+        roots: list[Path] = []
+        seen: set[str] = set()
+
+        def _add(p: Path) -> None:
+            s = str(p)
+            if s not in seen:
+                seen.add(s)
+                roots.append(p)
+
+        base = self.effective_base_dir
+        if base is not None:
+            _add(base)
+        _add(self.effective_alpha_dir)
+        _add(self.missions_dir)
+        if base is None:
+            _add(Path(__file__).resolve().parent.parent.parent)
+        return roots
 
     @property
     def alpha_workspace(self) -> Path:
@@ -369,13 +465,37 @@ class ServerConfig:
         ipc_host = get("BRIDGE_IPC_HOST", "127.0.0.1").strip()
         format_loopback_url_host(ipc_host)
 
-        db_path = Path(get("BRIDGE_DB_PATH", str(root / "data" / "bridge.db")))
-        ipc_token_path = Path(
-            get("BRIDGE_IPC_TOKEN_PATH", str(db_path.parent / "ipc.token"))
+        raw_db_path = get("BRIDGE_DB_PATH", "").strip()
+        db_path = Path(raw_db_path) if raw_db_path else (root / "data" / "bridge.db")
+        raw_token_path = get("BRIDGE_IPC_TOKEN_PATH", "").strip()
+        ipc_token_path = (
+            Path(raw_token_path)
+            if raw_token_path
+            else _resolve_default_ipc_token_path(db_path, db_path_overridden=bool(raw_db_path))
         )
-        missions_dir = Path(get("MISSIONS_DIR", str(home / "missions")))
+        base_dir_raw = get("AGY_BASE_DIR", "").strip()
+        base_dir = Path(base_dir_raw) if base_dir_raw else None
+        cred_dir_raw = get("AGY_CREDENTIALS_DIR", "").strip()
+        credentials_dir = Path(cred_dir_raw) if cred_dir_raw else (
+            (base_dir / "credentials") if base_dir is not None else resolve_credentials_dir(root)
+        )
+        default_missions = (
+            (base_dir / "missions")
+            if base_dir is not None
+            else (root.parent / "missions")
+            if (root.parent / "missions").is_dir()
+            else (home / "missions")
+        )
+        missions_dir = Path(get("MISSIONS_DIR", str(default_missions)))
         alpha_dir_raw = get("ALPHA_DIR", "").strip()
-        alpha_dir = Path(alpha_dir_raw) if alpha_dir_raw else (home / "alpha")
+        default_alpha = (
+            (base_dir / "alpha")
+            if base_dir is not None
+            else (root.parent / "alpha")
+            if (root.parent / "alpha").is_dir()
+            else (home / "alpha")
+        )
+        alpha_dir = Path(alpha_dir_raw) if alpha_dir_raw else default_alpha
         runs_tmp_raw = get("RUNS_TMP_DIR", "").strip()
         runs_tmp_dir = Path(runs_tmp_raw) if runs_tmp_raw else Path(tempfile.gettempdir())
         telegram_api_base_url = validate_telegram_api_base_url(
@@ -423,4 +543,6 @@ class ServerConfig:
             max_inline_chars=max(500, _parse_int(get("MAX_INLINE_CHARS", "3500"), 3500)),
             use_agy_sandbox=use_agy_sandbox,
             alpha_dir=alpha_dir,
+            base_dir=base_dir,
+            credentials_dir=credentials_dir,
         )

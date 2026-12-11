@@ -73,6 +73,7 @@ fi
 
 MISSIONS_DIR="$BASE_DIR/missions"
 ALPHA_DIR="$BASE_DIR/alpha"
+CREDENTIALS_DIR="$BASE_DIR/credentials"
 GEMINI_CFG="$SERVICE_HOME/.gemini/config"
 
 if [[ "$(readlink -f "$REPO_ROOT")" == "$(readlink -f "$TARGET_DIR")" ]]; then
@@ -106,6 +107,22 @@ sudo install -d -m 700 -o "$SERVICE_USER" -g "$SERVICE_USER" \
     "$ALPHA_DIR/inbox" \
     "$SERVICE_HOME/.gemini/antigravity-cli"
 
+# Strict OS-level credentials folder (root:root 0700; loaded by systemd EnvironmentFile= as root)
+sudo install -d -m 700 -o root -g root "$CREDENTIALS_DIR"
+if sudo test -f "$TARGET_DIR/.env"; then
+    if ! sudo test -f "$CREDENTIALS_DIR/.env"; then
+        echo "Migrating legacy $TARGET_DIR/.env -> $CREDENTIALS_DIR/.env (root:root 0600)..."
+        sudo install -m 600 -o root -g root "$TARGET_DIR/.env" "$CREDENTIALS_DIR/.env"
+    fi
+    sudo rm -f "$TARGET_DIR/.env"
+fi
+if sudo test -f "$CREDENTIALS_DIR/.env"; then
+    sudo chown root:root "$CREDENTIALS_DIR/.env"
+    sudo chmod 600 "$CREDENTIALS_DIR/.env"
+fi
+# Remove legacy on-disk ipc.token (now stored in systemd RuntimeDirectory /run/agy-telegram/ipc.token)
+sudo rm -f "$TARGET_DIR/data/ipc.token"
+
 sudo rm -rf "$TARGET_DIR/server" "$TARGET_DIR/tests" "$TARGET_DIR/global-config" "$TARGET_DIR/alpha-workspace" "$TARGET_DIR/systemd"
 
 tar -C "$REPO_ROOT" \
@@ -137,6 +154,8 @@ install_rewritten() {
         -e "s|/home/agy/agy-server|$TARGET_DIR|g" \
         -e "s|/home/agy/missions|$MISSIONS_DIR|g" \
         -e "s|/home/agy/alpha|$ALPHA_DIR|g" \
+        -e "s|/home/agy/credentials|$CREDENTIALS_DIR|g" \
+        -e "s|AGY_BASE_DIR=/home/agy|AGY_BASE_DIR=$BASE_DIR|g" \
         -e "s|/home/agy|$SERVICE_HOME|g" \
         -e "s|^User=agy$|User=$SERVICE_USER|g" \
         "$src" > "$tmp_out"
@@ -173,7 +192,9 @@ if [[ "$BASE_DIR" != "$SERVICE_HOME" ]]; then
         "$ALPHA_DIR/GEMINI.md" \
         "$ALPHA_DIR/.agents/skills/manage-missions/SKILL.md"
     printf 'MISSIONS_DIR=%s\nALPHA_DIR=%s\n' "$MISSIONS_DIR" "$ALPHA_DIR" \
-        | sudo -u "$SERVICE_USER" env HOME="$SERVICE_HOME" python3 "$TARGET_DIR/server/set_env.py"
+        | sudo env BRIDGE_ENV_FILE="$CREDENTIALS_DIR/.env" python3 "$TARGET_DIR/server/set_env.py"
+    sudo chown root:root "$CREDENTIALS_DIR/.env"
+    sudo chmod 600 "$CREDENTIALS_DIR/.env"
 fi
 
 if command -v apparmor_parser >/dev/null 2>&1; then

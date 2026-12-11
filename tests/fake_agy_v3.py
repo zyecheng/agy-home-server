@@ -133,8 +133,25 @@ def main(argv: list[str]) -> int:
         )
         return 0
 
-    # 2. On-Failure Overseer call (0-tool, no schema)
+    # 2. 0-tool Briefing / On-Failure Overseer calls (no schema)
     if is_briefing and not has_schema:
+        if "untrusted_mission_output_" in prompt:
+            if scenario == "briefing_error":
+                sys.stderr.write("simulated alpha briefing failure\n")
+                return 1
+            _emit(
+                out_format,
+                {
+                    "conversation_id": "conv-briefing-01",
+                    "status": "SUCCESS",
+                    "response": (
+                        "刚跑完一轮，output/ 里已经更新了最新报告（report.md），"
+                        "完整原稿存在仓库里，要展开看细节直接说。"
+                    ),
+                    "duration_seconds": 0.1,
+                },
+            )
+            return 0
         _emit(
             out_format,
             {
@@ -160,12 +177,15 @@ def main(argv: list[str]) -> int:
         if not conv_id:
             conv_id = f"conv-alpha-{os.environ.get('AGY_BRIDGE_BINDING_ID', '0')}"
         first_line = (prompt.splitlines()[0] if prompt else "")[:160]
+        briefing_flag = " | has_last_briefing=1" if "[last_briefing_sent" in prompt else ""
+        b_count = prompt.count("--- Briefing #")
+        count_flag = f" | briefing_count={b_count}" if b_count else ""
         _emit(
             out_format,
             {
                 "conversation_id": conv_id,
                 "status": "SUCCESS",
-                "response": f"Alpha reply from cwd={Path(os.getcwd()).name} | {first_line}",
+                "response": f"Alpha reply from cwd={Path(os.getcwd()).name} | {first_line}{briefing_flag}{count_flag}",
                 "duration_seconds": 0.1,
             },
         )

@@ -258,18 +258,25 @@ def _collect_sandbox_deny_paths(
     def _add(p: Path) -> None:
         try:
             key = str(p)
-        except Exception:
+            exists = p.exists()
+        except OSError:
             return
-        if key not in seen and p.exists():
+        if key not in seen and exists:
             seen.add(key)
             deny.append(p)
 
     # 1. Unconditionally mask ALL of ~/missions/ (zero TOCTOU if new private missions appear mid-run!)
     _add(config.missions_dir)
 
-    # 2. Mask server data dir (bridge.db, ipc.token, backups, failed_runs, staged_merges) & secrets
+    # 2. Mask server data dir (bridge.db, backups, staged_merges), credentials dir & runtime IPC secrets
     _add(config.db_path.parent)
     _add(config.ipc_token_path)
+    try:
+        if not run_dir.resolve().is_relative_to(config.ipc_token_path.parent.resolve()):
+            _add(config.ipc_token_path.parent)
+    except OSError:
+        pass
+    _add(config.effective_credentials_dir)
     repo_root = Path(__file__).resolve().parent.parent.parent
     _add(repo_root / ".env")
     _add(Path.home() / ".ssh")

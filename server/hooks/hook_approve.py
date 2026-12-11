@@ -83,6 +83,8 @@ _FORBIDDEN_HOST_MARKERS = (
     "/.gemini/",
     "/.ssh/",
     "/.env",
+    "/credentials/",
+    "/ipc.token",
     "/antigravity-oauth-token",
     "/etc/shadow",
 )
@@ -312,6 +314,7 @@ def _is_safe_readonly_stage(
     cwd: Path,
     ro_roots: list[Path],
     skills_roots: list[Path],
+    denied_roots: list[Path] | None = None,
 ) -> bool:
     """Validate a single pipeline stage against Option 1 read-only rules."""
     if not tokens:
@@ -326,7 +329,7 @@ def _is_safe_readonly_stage(
             return True
         if _is_under_bridge_skills(cand, skills_roots):
             return True
-        if _is_sensitive_host_path(cand):
+        if _is_sensitive_host_path(cand, extra_denied_roots=denied_roots):
             return False
         return _is_under_any_root(cand, ro_roots) is not None
 
@@ -605,6 +608,7 @@ def _is_safe_bridge_readonly_command(
     cwd: Path,
     ro_roots: list[Path],
     skills_roots: list[Path] | None = None,
+    denied_roots: list[Path] | None = None,
 ) -> bool:
     """Return True iff `cmd` is a strictly read-only command, `|` pipeline, or `&&`/`;` chain of them."""
     if not isinstance(cmd, str):
@@ -630,6 +634,7 @@ def _is_safe_bridge_readonly_command(
                 cwd=cwd,
                 ro_roots=ro_roots,
                 skills_roots=s_roots,
+                denied_roots=denied_roots,
             ):
                 return False
     return True
@@ -703,14 +708,77 @@ def _is_under_any_root(candidate: Path, roots: list[Path]) -> Path | None:
     return None
 
 
-def _is_sensitive_host_path(path: Path) -> bool:
-    norm = "/" + _norm_posix(path).lstrip("/")
+def _collect_denied_credential_roots(env: dict[str, str]) -> list[Path]:
+    """Collect credential/runtime-secret directories & files that must always be hard-denied."""
+    roots: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(raw: str | Path) -> None:
+        s = str(raw).strip()
+        if not s:
+            return
+        if s not in seen:
+            seen.add(s)
+            roots.append(Path(s))
+
+    for key in ("AGY_CREDENTIALS_DIR", "BRIDGE_ENV_FILE", "BRIDGE_IPC_TOKEN_PATH", "RUNTIME_DIRECTORY"):
+        val = env.get(key, "").strip()
+        if val:
+            _add(val)
+    _add(_REPO_ROOT.parent / "credentials")
+    if os.name != "nt":
+        _add(Path("/run/agy-telegram"))
+    return roots
+
+
+def _path_matches_sensitive_norm(norm: str) -> bool:
     if any(marker in norm for marker in _FORBIDDEN_HOST_MARKERS):
         return True
     if norm.endswith("/.env") or "/.env." in norm:
         return True
+    if norm.endswith("/credentials") or "/credentials/" in norm:
+        return True
+    if norm.endswith("/ipc.token"):
+        return True
+    if norm == "/run/agy-telegram" or norm.startswith("/run/agy-telegram/"):
+        return True
     if norm.startswith("/proc/") or norm == "/proc":
         return True
+    return False
+
+
+def _is_sensitive_host_path(
+    path: Path, *, extra_denied_roots: list[Path] | None = None
+) -> bool:
+    candidates = [path]
+    try:
+        resolved = path.resolve()
+        if resolved != path:
+            candidates.append(resolved)
+    except OSError:
+        pass
+
+    for cand in candidates:
+        norm = "/" + _norm_posix(cand).lstrip("/")
+        if _path_matches_sensitive_norm(norm):
+            return True
+
+    if extra_denied_roots:
+        for root in extra_denied_roots:
+            root_variants = [root]
+            try:
+                r_res = root.resolve()
+                if r_res != root:
+                    root_variants.append(r_res)
+            except OSError:
+                pass
+            for cand in candidates:
+                for rv in root_variants:
+                    try:
+                        if cand == rv or cand.is_relative_to(rv):
+                            return True
+                    except ValueError:
+                        continue
     return False
 
 
@@ -763,6 +831,7 @@ def _evaluate_sandbox_mode(
         if cleaned:
             ro_paths.append(Path(cleaned))
 
+    denied_roots = _collect_denied_credential_roots(env)
     cwd = Path(cwd_str) if cwd_str else (sandbox_root / "workspace")
     if _is_under_any_root(cwd, [sandbox_root]) is None:
         return _deny("sandbox hook: cwd is outside AGY_SANDBOX_ROOT")
@@ -816,7 +885,7 @@ def _evaluate_sandbox_mode(
         target = cwd if not raw_path else _resolve_candidate(raw_path, cwd)
         if target is None:
             return _deny("invalid path argument")
-        if _is_sensitive_host_path(target):
+        if _is_sensitive_host_path(target, extra_denied_roots=denied_roots):
             return _deny(f"access to sensitive host path is forbidden: {target}")
         matched = _is_under_any_root(target, ro_paths)
         if matched is None:
@@ -838,7 +907,7 @@ def _evaluate_sandbox_mode(
         target = _resolve_candidate(raw_path, cwd)
         if target is None:
             return _deny("invalid write path")
-        if _is_sensitive_host_path(target):
+        if _is_sensitive_host_path(target, extra_denied_roots=denied_roots):
             return _deny("write to sensitive host path is forbidden")
         matched_repo = _is_under_any_root(target, writable_roots)
         if matched_repo is None:
@@ -874,9 +943,11 @@ def _evaluate_bridge_mode(
     raw_path = _extract_path_arg(tool_input)
     target = _resolve_candidate(os.path.expanduser(raw_path), cwd) if raw_path else None
 
+    denied_roots = _collect_denied_credential_roots(env)
+
     # Always block writes to secrets / hook configs even in interactive Alpha bridge mode
     if tool_name in WRITE_TOOLS and target is not None:
-        if _is_sensitive_host_path(target):
+        if _is_sensitive_host_path(target, extra_denied_roots=denied_roots):
             return _deny("modifying sensitive host files/configs is forbidden via bridge")
         norm = _norm_posix(target)
         if norm.endswith("/.agents/hooks.json") or norm.endswith("/.agents/settings.json"):
@@ -884,7 +955,7 @@ def _evaluate_bridge_mode(
         if target.name in ("ipc.token", "bridge.db"):
             return _deny(f"modifying {target.name} directly is forbidden via bridge")
 
-    # Collect configured read roots (e.g. ~/alpha and ~/missions) + global skills dir
+    # Collect configured read roots (e.g. ~/agy-periodic-agent-tasks, ~/alpha, ~/missions) + global skills dir
     ro_roots: list[Path] = []
     bridge_ws = env.get("AGY_BRIDGE_WORKSPACE", "").strip()
     if bridge_ws:
@@ -901,14 +972,15 @@ def _evaluate_bridge_mode(
             ro_roots.append(Path(cleaned))
     skills_roots = _bridge_skills_roots(env)
 
-    # Auto-approve safe built-in reads across ~/.gemini/config/skills, safe host-info files, ~/alpha, and ~/missions
+    # Auto-approve safe built-in reads across ~/.gemini/config/skills, safe host-info files, and configured read roots
+    # (credentials, .env, ipc.token, ~/.ssh, and ~/.gemini secrets are always hard-denied first)
     if tool_name in READ_TOOLS:
         check_target = target or cwd
         if _is_under_bridge_skills(check_target, skills_roots):
             return _auto_approve()
         if _is_safe_bridge_host_info_file(check_target):
             return _auto_approve()
-        if _is_sensitive_host_path(check_target):
+        if _is_sensitive_host_path(check_target, extra_denied_roots=denied_roots):
             return _deny("reading sensitive host path is forbidden via bridge")
         if ro_roots and _is_under_any_root(check_target, ro_roots):
             return _auto_approve()
@@ -939,7 +1011,7 @@ def _evaluate_bridge_mode(
         cmd_cwd_raw = str(tool_input.get("Cwd") or tool_input.get("cwd") or "").strip()
         cmd_cwd = _resolve_candidate(os.path.expanduser(cmd_cwd_raw), cwd) if cmd_cwd_raw else cwd
         if cmd_cwd is not None and _is_safe_bridge_readonly_command(
-            cmd_str, cwd=cmd_cwd, ro_roots=ro_roots, skills_roots=skills_roots
+            cmd_str, cwd=cmd_cwd, ro_roots=ro_roots, skills_roots=skills_roots, denied_roots=denied_roots
         ):
             return _auto_approve()
 

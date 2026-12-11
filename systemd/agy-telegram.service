@@ -15,8 +15,13 @@ WatchdogSec=120
 User=agy
 WorkingDirectory=/home/agy/agy-server
 Environment="PATH=/home/agy/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="AGY_BASE_DIR=/home/agy"
 Environment="MISSIONS_DIR=/home/agy/missions"
 Environment="ALPHA_DIR=/home/agy/alpha"
+Environment="AGY_CREDENTIALS_DIR=/home/agy/credentials"
+EnvironmentFile=-/home/agy/credentials/.env
+RuntimeDirectory=agy-telegram
+RuntimeDirectoryMode=0700
 ExecStart=/usr/bin/python3 -m server.cli serve
 Restart=always
 RestartSec=5
@@ -35,7 +40,7 @@ UMask=0077
 ProtectSystem=strict
 ReadWritePaths=/home/agy/agy-server/data /home/agy/missions /home/agy/alpha /home/agy/.gemini/antigravity-cli
 ReadOnlyPaths=/home/agy/agy-server /home/agy/missions/GEMINI.md /home/agy/alpha/GEMINI.md /home/agy/alpha/.agents /home/agy/.gemini/config -/home/agy/.gemini/antigravity-cli/settings.json
-InaccessiblePaths=-/home/agy/.ssh
+InaccessiblePaths=-/home/agy/.ssh -/home/agy/credentials
 
 [Install]
 WantedBy=multi-user.target

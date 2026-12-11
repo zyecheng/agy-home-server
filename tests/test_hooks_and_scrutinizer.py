@@ -533,6 +533,122 @@ class TestPreToolUseHookSubprocessAndRules(unittest.TestCase):
         finally:
             _rmtree_force(Path(td))
 
+    def test_bridge_mode_allows_base_dir_reads_and_hard_denies_credentials_dir(self) -> None:
+        td = Path(tempfile.mkdtemp())
+        try:
+            base_dir = td / "agy-periodic-agent-tasks"
+            alpha_dir = base_dir / "alpha"
+            missions_dir = base_dir / "missions"
+            server_dir = base_dir / "agy-server"
+            cred_dir = base_dir / "credentials"
+            for d in (alpha_dir, missions_dir, server_dir / "server", server_dir / "docs", cred_dir):
+                d.mkdir(parents=True, exist_ok=True)
+            (server_dir / "README.md").write_text("# agy-server\n", encoding="utf-8")
+            (server_dir / "server" / "cli.py").write_text("# cli\n", encoding="utf-8")
+            (cred_dir / ".env").write_text("TELEGRAM_BOT_TOKEN=secret\n", encoding="utf-8")
+            (cred_dir / "oauth.json").write_text('{"token":"secret"}\n', encoding="utf-8")
+            (cred_dir / "ipc.token").write_text("deadbeef\n", encoding="utf-8")
+
+            from server.core.config import ServerConfig
+
+            cfg = ServerConfig(
+                missions_dir=missions_dir,
+                db_path=server_dir / "data" / "bridge.db",
+                ipc_host="127.0.0.1",
+                ipc_port=8765,
+                ipc_token_path=cred_dir / "ipc.token",
+                agy_bin="/usr/bin/true",
+                agy_model="",
+                agy_brain_dir=td / "brain",
+                agy_timeout_seconds=60,
+                timezone_name="America/Los_Angeles",
+                runs_tmp_dir=td / "runs",
+                alpha_dir=alpha_dir,
+                base_dir=base_dir,
+                credentials_dir=cred_dir,
+            )
+            self.assertEqual(cfg.effective_base_dir, base_dir)
+            self.assertEqual(cfg.effective_credentials_dir, cred_dir)
+            self.assertIn(base_dir, cfg.effective_bridge_read_roots)
+
+            read_roots = os.pathsep.join(str(p) for p in cfg.effective_bridge_read_roots)
+            env = {
+                "AGY_BRIDGE_ORIGIN": "bridge",
+                "AGY_BRIDGE_WORKSPACE": str(alpha_dir),
+                "AGY_BRIDGE_READ_ROOTS": read_roots,
+                "AGY_CREDENTIALS_DIR": str(cred_dir),
+                "BRIDGE_ENV_FILE": "",
+            }
+
+            # Reads anywhere in base_dir (including agy-server/server & docs) auto-approve
+            for ok_path in (
+                server_dir / "README.md",
+                server_dir / "server" / "cli.py",
+                missions_dir,
+                base_dir,
+            ):
+                self.assertEqual(
+                    evaluate_hook_request(
+                        {"toolCall": {"name": "read_file", "args": {"Path": str(ok_path)}}, "cwd": str(alpha_dir)},
+                        env=env,
+                    )["decision"],
+                    "auto_approve",
+                    f"Expected auto_approve for read inside base_dir: {ok_path}",
+                )
+            self.assertEqual(
+                evaluate_hook_request(
+                    {"toolCall": {"name": "run_command", "args": {"CommandLine": f"cat {(server_dir / 'README.md').as_posix()}"}}, "cwd": str(alpha_dir)},
+                    env=env,
+                )["decision"],
+                "auto_approve",
+            )
+
+            # Reads & writes to credentials/ (folder or any file inside) and ipc.token are HARD-DENIED
+            for bad_path in (
+                cred_dir,
+                cred_dir / ".env",
+                cred_dir / "oauth.json",
+                cred_dir / "ipc.token",
+                Path("/run/agy-telegram/ipc.token"),
+            ):
+                for tool in ("read_file", "list_dir", "write_file"):
+                    res = evaluate_hook_request(
+                        {"toolCall": {"name": tool, "args": {"Path": str(bad_path)}}, "cwd": str(alpha_dir)},
+                        env=env,
+                    )
+                    self.assertEqual(
+                        res["decision"],
+                        "deny",
+                        f"Expected hard-deny for {tool}({bad_path}), got {res}",
+                    )
+                    self.assertIn("forbidden", res.get("reason", "").lower())
+
+            # Shell read commands targeting credentials/ are NOT auto-approved
+            for bad_cmd in (
+                f"ls {cred_dir.as_posix()}",
+                f"cat {(cred_dir / '.env').as_posix()}",
+                f"cat {(cred_dir / 'oauth.json').as_posix()}",
+                f"cat {(cred_dir / 'ipc.token').as_posix()}",
+                "cat /run/agy-telegram/ipc.token",
+            ):
+                res = evaluate_hook_request(
+                    {"toolCall": {"name": "run_command", "args": {"CommandLine": bad_cmd}}, "cwd": str(alpha_dir)},
+                    env=env,
+                )
+                self.assertEqual(
+                    res["decision"],
+                    "deny",
+                    f"Expected non-auto-approved deny for shell cmd: {bad_cmd}",
+                )
+
+            # Sandbox deny paths include credentials_dir
+            my_run = cfg.runs_tmp_dir / "public" / "agy-run-1"
+            my_run.mkdir(parents=True)
+            deny_paths = _collect_sandbox_deny_paths(cfg, "m1", my_run, {}, network="public_only")
+            self.assertIn(cred_dir, deny_paths)
+        finally:
+            _rmtree_force(td)
+
 
 class TestCommitScrutinizerStageAAndB(unittest.TestCase):
     def test_stage_a_blocks_forbidden_schemes_secrets_and_executables(self) -> None:

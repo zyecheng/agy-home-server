@@ -21,11 +21,14 @@ import queue
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from ..core.briefing import compose_alpha_output_briefing
 from ..core.config import ServerConfig
-from ..core.db import LiaisonBinding, MissionStore, PendingMerge
+from ..core.db import LiaisonBinding, LiaisonBriefing, MissionStore, PendingMerge
 from ..core.missions import list_missions, load_mission
 from ..core.scheduler import MissionScheduler
 from ..utils.agy_runner import AgyRunner, format_channel_envelope
@@ -227,13 +230,33 @@ class TelegramAdapter:
             return
 
         parts: list[str] = []
+        briefing_text: str | None = None
+        output_sha = str(auto_merged.get("output") or "")
         if "output" in auto_merged:
-            sha = str(auto_merged["output"])[:7]
+            sha = output_sha[:7]
             summary = str(data.get("summary") or "").strip()
-            parts.append(f"**[{mid}] New output committed (`{sha}`)**")
-            if summary:
-                parts.append(summary)
-        if rejected:
+            briefing_text = compose_alpha_output_briefing(
+                self.config,
+                self.runner,
+                mission_id=mid,
+                commit_sha=output_sha,
+                raw_summary=summary,
+                rejected_repos=rejected or None,
+            )
+            if briefing_text:
+                parts.append(briefing_text)
+            else:
+                # Fail-safe fallback if briefing LLM failed or timed out
+                parts.append(f"**[{mid}] New output committed (`{sha}`)**")
+                if summary:
+                    parts.append(summary)
+                if rejected:
+                    rej_lines = [f"**[{mid}] Scrutinizer rejected changes:**"]
+                    for repo, findings in rejected.items():
+                        joined = "; ".join(str(x) for x in (findings or [])[:5])
+                        rej_lines.append(f"- `{repo}/`: {joined or 'rejected'}")
+                    parts.append("\n".join(rej_lines))
+        elif rejected:
             rej_lines = [f"**[{mid}] Scrutinizer rejected changes:**"]
             for repo, findings in rejected.items():
                 joined = "; ".join(str(x) for x in (findings or [])[:5])
@@ -241,9 +264,20 @@ class TelegramAdapter:
             parts.append("\n".join(rej_lines))
 
         if parts:
+            delivered_text = "\n\n".join(parts)
+            # Option 2 seamless memory: persist BEFORE sending so immediate user replies see it race-free
+            binding = self.store.get_binding_by_endpoint(
+                channel="telegram", chat_id=chat_id, thread_id=thread_id
+            )
+            if binding is not None:
+                self.store.record_binding_briefing(
+                    binding.id,
+                    text=delivered_text,
+                    commit_sha=output_sha,
+                )
             self.telegram.send_text_or_markdown_file(
                 chat_id,
-                "\n\n".join(parts),
+                delivered_text,
                 thread_id=thread_id,
                 disable_web_page_preview=True,
                 filename_prefix=f"update-{mid}",
@@ -575,6 +609,13 @@ class TelegramAdapter:
 
         return False
 
+    def _format_briefing_ts(self, ts: float) -> str:
+        try:
+            tz = ZoneInfo(self.config.timezone_name)
+            return datetime.fromtimestamp(ts, tz=tz).strftime("%Y-%m-%d %H:%M %Z")
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            return datetime.fromtimestamp(ts).astimezone().strftime("%Y-%m-%d %H:%M %Z")
+
     def _run_alpha_turn(
         self,
         binding: LiaisonBinding,
@@ -614,12 +655,48 @@ class TelegramAdapter:
 
             body_parts = [p for p in (text, loc_note) if p]
             combined_text = "\n".join(body_parts) or "(attachment)"
-            initial_ctx = ""
+            ctx_blocks: list[str] = []
             if fresh.mission_id and not fresh.agy_conversation_id:
-                initial_ctx = (
+                ctx_blocks.append(
                     f"[context: dedicated Telegram topic for mission `{fresh.mission_id}`; "
                     f"files live at `{self.config.missions_dir / fresh.mission_id}`]"
                 )
+            injected_briefing_max_id: int | None = None
+            undelivered, omitted_earlier = self.store.list_undelivered_briefings(fresh.id, limit=10)
+            if undelivered:
+                block_lines: list[str] = []
+                omitted_note = (
+                    f" | omitted_earlier: {omitted_earlier} (check output/ git log if needed)"
+                    if omitted_earlier > 0
+                    else ""
+                )
+                block_lines.append(
+                    f"[last_briefing_sent | count: {len(undelivered)}{omitted_note}]"
+                )
+                # Keep total injected briefing context bounded while preserving newest briefings in full
+                max_total_chars = 6000
+                formatted_items: list[str] = []
+                for idx, br in enumerate(undelivered, 1):
+                    ts_str = self._format_briefing_ts(br.created_at)
+                    sha_note = f" | commit: {br.commit_sha[:7]}" if br.commit_sha else ""
+                    header = f"--- Briefing #{idx} | time: {ts_str}{sha_note} ---"
+                    formatted_items.append(f"{header}\n{br.briefing_text}")
+                # Trim oldest entries first only if total exceeds budget
+                total_len = sum(len(x) for x in formatted_items)
+                trimmed_count = 0
+                while len(formatted_items) > 1 and total_len > max_total_chars:
+                    removed = formatted_items.pop(0)
+                    total_len -= len(removed)
+                    trimmed_count += 1
+                if trimmed_count > 0:
+                    block_lines.append(
+                        f"(+{trimmed_count} earlier briefing(s) truncated for context budget; check output/ git log if needed)"
+                    )
+                block_lines.extend(formatted_items)
+                block_lines.append("[/last_briefing_sent]")
+                ctx_blocks.append("\n".join(block_lines))
+                injected_briefing_max_id = undelivered[-1].id
+            initial_ctx = "\n".join(ctx_blocks)
 
             prompt = format_channel_envelope(
                 "telegram",
@@ -642,7 +719,7 @@ class TelegramAdapter:
 
             t_typing = threading.Thread(target=_typing_keepalive, name="tg-typing", daemon=True)
             t_typing.start()
-            read_roots = os.pathsep.join([str(alpha_dir), str(self.config.missions_dir)])
+            read_roots = os.pathsep.join(str(p) for p in self.config.effective_bridge_read_roots)
             try:
                 res = self.runner.run_prompt(
                     prompt,
@@ -656,6 +733,7 @@ class TelegramAdapter:
                     extra_env={
                         "AGY_BRIDGE_WORKSPACE": str(alpha_dir),
                         "AGY_BRIDGE_READ_ROOTS": read_roots,
+                        "AGY_CREDENTIALS_DIR": str(self.config.effective_credentials_dir),
                     },
                 )
             finally:
@@ -664,6 +742,8 @@ class TelegramAdapter:
 
             if res.conversation_id:
                 self.store.set_binding_conversation(fresh.id, res.conversation_id)
+            if res.status == "SUCCESS" and injected_briefing_max_id is not None:
+                self.store.mark_briefings_delivered(fresh.id, up_to_id=injected_briefing_max_id)
 
             if res.status == "SUCCESS" and res.response:
                 self.telegram.send_text_or_markdown_file(
